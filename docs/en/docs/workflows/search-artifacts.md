@@ -114,7 +114,10 @@ Only enabled channels can have weights, and their total must be positive. `min_s
 retrieval score. Explicit vector and hybrid requests surface embedding or storage failures.
 
 Document embeddings are generated before approval, direct writes, publication, and merge/restore commits.
-The exact revision, embedding input hash, profile fingerprint, and vector are persisted in `pc_experience_embeddings`. Publication
+Each active Experience persists two orthogonal vectors in `pc_experience_embeddings`: `trigger` (failure `recall_cue`,
+optional `symptom`, and `situation`) and `resolution` (`lesson`, `action`, and `outcome`), each storing its exact
+revision, embedding input hash, recipe-bound profile fingerprint, and vector. Vector search folds both channels per
+Experience by minimum L2 distance into the single public `vector` channel. Publication
 updates the authoritative head, FTS projection, and vector projection in the same transaction. Lifecycle changes
 remove inactive heads from the sqlite-vec helper; native retrieval filters by the exact active head before selecting candidates.
 Query execution generates only the query vector and
@@ -131,9 +134,11 @@ powercontext server experience-rebuild-projection --env-file /path/to/server.env
 ```
 
 This command supports SQLite, OceanBase, and seekDB. It embeds missing or mismatched active revisions, removes obsolete
-projection rows, and repairs the SQLite helper; native indexes are maintained by the database. It reuses matching
-document vectors. Use `--scope-id` for one Scope; omit it for the
-whole database. `--batch-size` defaults to `inference.embedding_batch_size`. The JSON result reports `rebuilt`
+projection rows, and repairs the SQLite helper; native indexes are maintained by the database. It skips an Experience
+when both `trigger` and `resolution` vectors are complete and match the current active revision, vector recipe, and
+Embedding profile. If either vector is missing or mismatched, it regenerates and replaces both vectors.
+Use `--scope-id` for one Scope; omit it for the whole database. `--batch-size` defaults to
+`inference.embedding_batch_size`. The JSON result reports `rebuilt`
 and `ready` for the selected Scope or database. Completed batches survive interruption; rerunning fills the remainder.
 The target database must already exist. For managed databases, complete pending migration or archive restoration
 before rebuilding. Expected backend, projection, and model failures return a `state: blocked` JSON result with
@@ -147,7 +152,7 @@ OceanBase maintenance verifies that two connections reach the same database and 
 transaction and commit. Loss of the coordinator lock prevents the next batch from committing.
 An incomplete vector projection returns `ArtifactSearchUnavailable` with the rebuild command instead of partial
 vector results.
-Managed database verification rejects incompatible profile fingerprints and vector schema. SQLite also checks vector
+Managed database verification rejects unknown channels, incompatible profile fingerprints, and vector schema. SQLite also checks vector
 byte lengths and helper rows against the matching active Experience projections.
 Portable archive restoration backfills Experience vectors before reporting that projections are ready.
 Document embedding usage is attributed to `experience_indexing`; query embedding usage to `experience_recall`.

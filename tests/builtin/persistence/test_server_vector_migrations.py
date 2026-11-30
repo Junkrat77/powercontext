@@ -158,7 +158,7 @@ def test_vector_upgrade_preserves_history_shape_and_matches_fresh_storage(tmp_pa
         assert searched.json()["hits"][0]["memory"]["text"] == "New vectors remain searchable after maintenance."
 
 
-@pytest.mark.parametrize("damage", ["profile", "length", "helper"])
+@pytest.mark.parametrize("damage", ["profile", "channel", "length", "helper"])
 def test_vector_verify_rejects_corrupt_experience_projection(tmp_path, damage):
     from powercontext.builtin.records import ArtifactWrite
     from powercontext.builtin.runtime import open_builtin_runtime
@@ -189,6 +189,8 @@ def test_vector_verify_rejects_corrupt_experience_projection(tmp_path, damage):
     with closing(connect(database)) as connection, connection:
         if damage == "profile":
             connection.execute("UPDATE pc_experience_embeddings SET profile_fingerprint='wrong'")
+        elif damage == "channel":
+            connection.execute("UPDATE pc_experience_embeddings SET channel='unknown' WHERE channel='trigger'")
         elif damage == "length":
             connection.execute("UPDATE pc_artifact_heads SET lifecycle_state='deprecated' WHERE family='experience'")
             connection.execute("UPDATE pc_experience_embeddings SET embedding=x'0102'")

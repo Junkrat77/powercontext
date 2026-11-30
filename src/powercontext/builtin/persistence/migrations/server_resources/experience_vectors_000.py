@@ -14,11 +14,13 @@
 
 """Validate persisted Experience vectors and the SQLite active-head helper."""
 
-import hashlib
-
 from sqlalchemy import text
 
 from powercontext.builtin.artifacts.memory import EmbeddingProfile
+from powercontext.builtin.persistence.experience_vectors import (
+    VALID_EXPERIENCE_CHANNELS_SQL,
+    experience_profile_fingerprint,
+)
 from powercontext.builtin.persistence.migrations.models import MigrationError
 
 
@@ -32,10 +34,10 @@ def validate(connection, *, configuration):
         return
     profile = EmbeddingProfile.model_validate(configuration["embedding_profile"])
     parameters = {
-        "profile": hashlib.sha256(profile.model_dump_json().encode()).hexdigest(),
+        "profile": experience_profile_fingerprint(profile),
         "length": profile.dimension * 4,
     }
-    invalid = "profile_fingerprint<>:profile"
+    invalid = f"channel NOT IN {VALID_EXPERIENCE_CHANNELS_SQL} OR profile_fingerprint<>:profile"
     if connection.dialect.name == "sqlite":
         invalid += " OR length(embedding)<>:length"
     if connection.execute(
@@ -46,10 +48,11 @@ def validate(connection, *, configuration):
     if connection.dialect.name != "sqlite":
         return  # Native VECTOR dimension and HNSW definitions are checked by the managed layout.
     expected = (
-        "SELECT p.vector_id, p.scope_id, p.embedding FROM pc_experience_embeddings p "
+        "SELECT p.vector_id, p.scope_id, p.embedding FROM pc_experience_embeddings p "  # noqa: S608 -- Fixed channels.
         "JOIN pc_artifact_heads h ON h.scope_id=p.scope_id AND h.family='experience' "
         "AND h.artifact_id=p.artifact_id AND h.revision=p.revision "
-        "WHERE h.lifecycle_state='active' AND p.profile_fingerprint=:profile"
+        f"WHERE h.lifecycle_state='active' AND p.channel IN {VALID_EXPERIENCE_CHANNELS_SQL} "
+        "AND p.profile_fingerprint=:profile"
     )
     actual = "SELECT rowid, scope_id, embedding FROM pc_experience_vec"
     for left, right in ((expected, actual), (actual, expected)):

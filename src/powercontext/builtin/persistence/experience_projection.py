@@ -18,12 +18,17 @@ import hashlib
 from collections.abc import Callable
 from contextlib import nullcontext
 from itertools import groupby
-from typing import cast
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from powercontext.builtin.artifacts.experience import Experience, ExperienceContent, experience_search_text
+from powercontext.builtin.artifacts.experience import (
+    EXPERIENCE_VECTOR_CHANNELS,
+    Experience,
+    ExperienceContent,
+    experience_embedding_texts,
+    experience_search_text,
+)
 from powercontext.builtin.artifacts.memory.canonical import canonical_embedding
 from powercontext.builtin.inference import EmbeddingModel, InvalidInferenceOutputError
 from powercontext.builtin.inference.usage import UsageReporter, bind_usage_reporter
@@ -33,19 +38,23 @@ from powercontext.builtin.persistence.experience_vectors import ExperienceVector
 from powercontext.builtin.statistics import ModelUsagePurpose
 
 
+class ExperienceVectorEntry(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    channel: str
+    vector: tuple[float, ...]
+    input_hash: str
+
+
 class ExperienceProjection(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     content: ExperienceContent
-    vector: tuple[float, ...] | None = None
+    vectors: tuple[ExperienceVectorEntry, ...] = ()
 
     @property
     def input_text(self) -> str:
         return experience_search_text(self.content)
-
-    @property
-    def input_hash(self) -> str:
-        return hashlib.sha256(self.input_text.encode()).hexdigest()
 
 
 class ExperienceProjectionPublisher:
@@ -70,13 +79,20 @@ class ExperienceProjectionPublisher:
     async def prepare_many(
         self, contents: tuple[ExperienceContent, ...], *, usage_scope_id: str | None = None
     ) -> tuple[ExperienceProjection, ...]:
-        inputs = tuple(experience_search_text(content) for content in contents)
         profile = None if self.vectors is None else self.vectors.profile
         if profile is None:
             return tuple(ExperienceProjection(content=content) for content in contents)
         model = self.model
         if model is None or model.profile != profile:
             raise InvalidInferenceOutputError("embed", "Experience embedding profile does not match index")
+        channel_inputs: list[tuple[str, str, str]] = []
+        for content in contents:
+            texts = experience_embedding_texts(content)
+            for channel in EXPERIENCE_VECTOR_CHANNELS:
+                text_value = texts[channel]
+                channel_inputs.append((channel, text_value, hashlib.sha256(text_value.encode()).hexdigest()))
+        step = max(1, self.batch_size)
+        raw_vectors: list[tuple[float, ...]] = []
         with (
             bind_usage_reporter(
                 self._usage_reporter(usage_scope_id), embedding_purpose=ModelUsagePurpose.EXPERIENCE_INDEXING
@@ -84,19 +100,34 @@ class ExperienceProjectionPublisher:
             if self._usage_reporter is not None and usage_scope_id is not None
             else nullcontext()
         ):
-            result = await model.embed(inputs)
-        if len(result.vectors) != len(inputs):
-            raise InvalidInferenceOutputError("embed", "provider returned the wrong vector count")
-        try:
-            vectors = tuple(
-                canonical_embedding(vector, dimension=profile.dimension, normalization=profile.normalization)
-                for vector in result.vectors
-            )
-        except (ValueError, TypeError):
-            raise InvalidInferenceOutputError("embed", "provider returned an invalid Experience vector") from None
+            for offset in range(0, len(channel_inputs), step):
+                chunk = tuple(item[1] for item in channel_inputs[offset : offset + step])
+                result = await model.embed(chunk)
+                if len(result.vectors) != len(chunk):
+                    raise InvalidInferenceOutputError("embed", "provider returned the wrong vector count")
+                try:
+                    raw_vectors.extend(
+                        canonical_embedding(vector, dimension=profile.dimension, normalization=profile.normalization)
+                        for vector in result.vectors
+                    )
+                except (ValueError, TypeError):
+                    raise InvalidInferenceOutputError(
+                        "embed", "provider returned an invalid Experience vector"
+                    ) from None
+        width = len(EXPERIENCE_VECTOR_CHANNELS)
         return tuple(
-            ExperienceProjection(content=content, vector=vector)
-            for content, vector in zip(contents, vectors, strict=True)
+            ExperienceProjection(
+                content=content,
+                vectors=tuple(
+                    ExperienceVectorEntry(channel=channel, vector=vector, input_hash=input_hash)
+                    for (channel, _, input_hash), vector in zip(
+                        channel_inputs[index * width : (index + 1) * width],
+                        raw_vectors[index * width : (index + 1) * width],
+                        strict=True,
+                    )
+                ),
+            )
+            for index, content in enumerate(contents)
         )
 
     async def publish(
@@ -104,12 +135,12 @@ class ExperienceProjectionPublisher:
     ) -> None:
         await self.index.replace(connection, scope, experience)
         if self.vectors is not None:
-            if projection.vector is None:
+            if not projection.vectors:
                 await self.vectors.remove(connection, scope, experience.artifact_id)
             else:
-                await self.vectors.replace(
-                    connection, scope, experience.as_ref(), projection.vector, projection.input_hash
-                )
+                ref = experience.as_ref()
+                for entry in projection.vectors:
+                    await self.vectors.replace(connection, scope, ref, entry.channel, entry.vector, entry.input_hash)
 
     async def remove(self, connection: AsyncConnection, scope: str, artifact_id: str) -> None:
         await self.index.remove(connection, scope, artifact_id)
@@ -120,10 +151,11 @@ class ExperienceProjectionPublisher:
         vectors = self.vectors
         if vectors is None or vectors.profile is None:
             return 0
+        experience_batch = max(1, self.batch_size // len(EXPERIENCE_VECTOR_CHANNELS))
         rebuilt = 0
         while True:
             async with database.transaction() as connection:
-                batch = await vectors.missing(connection, self.batch_size, scope_id=scope_id)
+                batch = await vectors.missing(connection, experience_batch, scope_id=scope_id)
             if not batch:
                 return rebuilt
             for scope, entries in groupby(batch, key=lambda entry: entry[0]):
@@ -131,7 +163,6 @@ class ExperienceProjectionPublisher:
                 projections = await self.prepare_many(tuple(content for _, _, content in records), usage_scope_id=scope)
                 async with database.transaction() as connection:
                     for (_, ref, _), projection in zip(records, projections, strict=True):
-                        await vectors.replace(
-                            connection, scope, ref, cast(tuple[float, ...], projection.vector), projection.input_hash
-                        )
+                        for entry in projection.vectors:
+                            await vectors.replace(connection, scope, ref, entry.channel, entry.vector, entry.input_hash)
                 rebuilt += len(records)

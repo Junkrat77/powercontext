@@ -158,6 +158,10 @@ def experience_searchable_text(content: ExperienceContent, /) -> str:
     return analyze_text(experience_search_text(content))
 
 
+EXPERIENCE_VECTOR_CHANNELS: tuple[str, str] = ("trigger", "resolution")
+EXPERIENCE_VECTOR_RECIPE = "experience.vector.trigger-resolution.v1"
+
+
 def experience_search_text(content: ExperienceContent, /) -> str:
     """Return only user-authored fields so renderer labels cannot cause matches."""
 
@@ -169,10 +173,28 @@ def experience_search_text(content: ExperienceContent, /) -> str:
     return "\n".join(fields)
 
 
+def experience_embedding_texts(content: ExperienceContent, /) -> dict[str, str]:
+    """Build orthogonal trigger and resolution inputs for Experience vectors."""
+
+    trigger_fields: list[str] = []
+    if content.failure is not None:
+        trigger_fields.append(content.failure.signature.recall_cue)
+        if content.failure.signature.symptom is not None:
+            trigger_fields.append(content.failure.signature.symptom)
+    trigger_fields.append(content.situation)
+    return {
+        "trigger": "\n".join(trigger_fields),
+        "resolution": "\n".join((content.lesson, content.action, content.outcome)),
+    }
+
+
 __all__ = [
+    "EXPERIENCE_VECTOR_CHANNELS",
+    "EXPERIENCE_VECTOR_RECIPE",
     "ExperienceSearchHit",
     "ExperienceSearchOutcome",
     "ExperienceSearchRequest",
+    "experience_embedding_texts",
     "experience_search_text",
     "experience_searchable_text",
     "render_experience",

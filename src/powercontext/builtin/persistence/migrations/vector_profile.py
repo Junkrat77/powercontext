@@ -29,6 +29,7 @@ from sqlalchemy.exc import OperationalError
 
 from powercontext.builtin.artifacts.memory import EmbeddingProfile
 from powercontext.builtin.persistence.atomic_memory_index import atomic_memory_profile_fingerprint
+from powercontext.builtin.persistence.experience_vectors import experience_profile_fingerprint
 
 from .models import MigrationError, digest
 
@@ -61,7 +62,7 @@ class ServerVectorProfile:
                 (directory / resource)
                 .read_text(encoding="utf-8")
                 .replace("__DIMENSION__", str(profile.dimension))
-                .replace("__EXPERIENCE_FINGERPRINT__", hashlib.sha256(profile.model_dump_json().encode()).hexdigest())
+                .replace("__EXPERIENCE_FINGERPRINT__", experience_profile_fingerprint(profile))
             )
             for revision, resource in manifest.get("vector_profile_extensions", {}).get("revisions", {}).items()
         }

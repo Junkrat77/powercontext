@@ -150,7 +150,7 @@ def test_experience_hybrid_ranks_both_channels(tmp_path, backend) -> None:
             usage = (await runtime.statistics.for_scope(scope).overview()).usage
             indexing = next(item for item in usage.by_purpose if item.purpose == "experience_indexing")
             assert indexing.embedding.requests == 3
-            assert indexing.embedding.input_tokens == 21
+            assert indexing.embedding.input_tokens == 42
             application = runtime.artifacts.for_scope(scope)
             request = {"query": "rollback", "mode": "hybrid", "include_scores": True}
 
@@ -168,7 +168,7 @@ def test_experience_hybrid_ranks_both_channels(tmp_path, backend) -> None:
                 semantic.artifact_id: {"vector"},
                 lexical.artifact_id: {"text"},
             }
-            assert len(embedding.documents) == 3
+            assert len(embedding.documents) == 6
 
             vector = await application.search("experience", {**request, "mode": "vector"})
             assert {match.artifact_ref.artifact_id for match in vector.matches} == {
@@ -186,7 +186,7 @@ def test_experience_hybrid_ranks_both_channels(tmp_path, backend) -> None:
             assert (await application.search("experience", {**request, "min_score": 0.75})).matches == result.matches[
                 :1
             ]
-            assert len(embedding.documents) == 3
+            assert len(embedding.documents) == 6
 
     asyncio.run(scenario())
 
@@ -284,8 +284,8 @@ def test_experience_archive_restore_is_vector_ready(tmp_path) -> None:
             }
             usage = (await target.statistics.for_scope(scope).overview()).usage
             indexing = next(item for item in usage.by_purpose if item.purpose == "experience_indexing")
-            assert indexing.embedding.requests == 2
-            assert indexing.embedding.input_tokens == 14
+            assert indexing.embedding.requests == 4
+            assert indexing.embedding.input_tokens == 28
 
     asyncio.run(scenario())
 
@@ -365,7 +365,8 @@ def test_experience_projection_rebuild_cli(tmp_path, monkeypatch, projection_sta
     config = BuiltinConfig(
         database=(
             SQLiteConfig(url=f"sqlite+aiosqlite:///{database}") if backend == "sqlite" else SeekDBConfig(path=database)
-        )
+        ),
+        inference=InferenceConfig(embedding_batch_size=1),
     )
     runner = deployment_runner(
         ServerSettings(database=config.database),
@@ -413,7 +414,7 @@ def test_experience_projection_rebuild_cli(tmp_path, monkeypatch, projection_sta
     result = CliRunner().invoke(cli, [*arguments, "--maintenance-confirmed"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == {"rebuilt": 2, "ready": True, "scope_id": scope}
-    assert len(embedding.documents) == 2
+    assert len(embedding.documents) == 4
     assert runner.verify().state == "ready"
 
     async def reopened():
@@ -441,7 +442,7 @@ def test_experience_projection_rebuild_cli(tmp_path, monkeypatch, projection_sta
             )
             usage = (await runtime.statistics.for_scope(scope).overview()).usage
             indexing = next(item for item in usage.by_purpose if item.purpose == "experience_indexing")
-            assert indexing.embedding.requests == 4  # Two writes and two offline backfill requests.
+            assert indexing.embedding.requests == 8  # Four write-channel texts and four offline backfill texts.
             assert not embedding.documents
 
     asyncio.run(reopened())
@@ -619,6 +620,125 @@ def test_experience_hybrid_uses_deployment_recall_channel_weights() -> None:
 
     assert asyncio.run(run(3.0, 1.0)) == ("lexical", "lexical", "lexical")
     assert asyncio.run(run(1.0, 3.0)) == ("semantic", "semantic", "lexical")
+
+
+def test_experience_dual_vectors_match_trigger_and_resolution_independently() -> None:
+    from powercontext.builtin.artifacts.experience import (
+        ExperienceContent,
+        FailureRecord,
+        FailureSignature,
+        FailureVerification,
+        experience_embedding_texts,
+    )
+    from powercontext.builtin.records import ArtifactWrite
+
+    class OrthogonalEmbedding:
+        profile = EmbeddingProfile(profile_id="experience-dual", model="fixture", dimension=3)
+
+        def __init__(self) -> None:
+            self.documents: list[str] = []
+            self.queries: list[str] = []
+
+        async def embed(self, texts: tuple[str, ...], /) -> EmbeddingResult:
+            self.documents.extend(texts)
+            vectors = []
+            for item in texts:
+                if "socket reset" in item:
+                    vectors.append((1.0, 0.0, 0.0))
+                elif "exponential backoff" in item:
+                    vectors.append((0.0, 0.0, 1.0))
+                else:
+                    vectors.append((0.0, 1.0, 0.0))
+            return EmbeddingResult(vectors=tuple(vectors))
+
+        async def embed_query(self, texts: tuple[str, ...], /) -> EmbeddingResult:
+            self.queries.extend(texts)
+            return EmbeddingResult(
+                vectors=tuple((1.0, 0.0, 0.0) if "socket" in item else (0.0, 0.0, 1.0) for item in texts)
+            )
+
+    content_with_failure = ExperienceContent(
+        situation="connection dropped",
+        action="switch pool",
+        outcome="recovered",
+        lesson="check pool health",
+        failure=FailureRecord(
+            signature=FailureSignature(recall_cue="socket reset", symptom="ECONNRESET"),
+            repair_surface="working_state",
+            verification=FailureVerification(condition="pool healthy", check_subject="healthcheck"),
+        ),
+    )
+    texts = experience_embedding_texts(content_with_failure)
+    assert texts == {
+        "trigger": "socket reset\nECONNRESET\nconnection dropped",
+        "resolution": "check pool health\nswitch pool\nrecovered",
+    }
+
+    async def scenario() -> None:
+        embedding = OrthogonalEmbedding()
+        async with open_builtin_runtime(BuiltinConfig(database=SQLiteConfig()), embedding_model=embedding) as runtime:
+            scope = await _scope(runtime)
+            trigger_hit = await runtime.records.for_scope(scope).create_artifact(
+                "experience", ArtifactWrite(content=content_with_failure.model_dump(mode="json"))
+            )
+            resolution_hit = await runtime.records.for_scope(scope).create_artifact(
+                "experience",
+                ArtifactWrite(
+                    content={
+                        "situation": "rate limited",
+                        "action": "retry with jitter",
+                        "outcome": "succeeded",
+                        "lesson": "use exponential backoff",
+                    }
+                ),
+            )
+            application = runtime.artifacts.for_scope(scope)
+            by_trigger = await application.search(
+                "experience", {"query": "socket error", "mode": "vector", "include_scores": True}
+            )
+            assert [match.artifact_ref for match in by_trigger.matches] == [
+                ArtifactRef(family="experience", artifact_id=trigger_hit.artifact_id, revision=trigger_hit.revision)
+            ]
+            assert by_trigger.matches[0].channel_scores is not None
+            assert set(by_trigger.matches[0].channel_scores) == {"vector"}
+            assert by_trigger.matches[0].channel_scores["vector"].raw == 0.0
+
+            by_resolution = await application.search(
+                "experience", {"query": "backoff strategy", "mode": "vector", "include_scores": True}
+            )
+            assert [match.artifact_ref for match in by_resolution.matches] == [
+                ArtifactRef(
+                    family="experience", artifact_id=resolution_hit.artifact_id, revision=resolution_hit.revision
+                )
+            ]
+            assert by_resolution.matches[0].channel_scores is not None
+            assert set(by_resolution.matches[0].channel_scores) == {"vector"}
+            assert by_resolution.matches[0].channel_scores["vector"].raw == 0.0
+
+            # Deleting only one channel must fail explicit vector/hybrid search and fall back to FTS in prepare.
+            async with runtime.primary_database.transaction() as connection:
+                await connection.exec_driver_sql(
+                    "DELETE FROM pc_experience_embeddings WHERE scope_id=:scope AND channel='resolution'",
+                    {"scope": scope},
+                )
+            embedding.queries.clear()
+            with pytest.raises(ArtifactSearchUnavailable, match="experience-rebuild-projection"):
+                await application.search("experience", {"query": "socket error", "mode": "vector"})
+            assert not embedding.queries
+            prepared = await runtime.context.for_scope(scope).prepare(
+                PrepareContextRequest(
+                    query="socket reset",
+                    assembly=ContextAssembly(sections=(ContextAssemblySection(family="experience", limit=2),)),
+                    include_receipt=True,
+                )
+            )
+            assert isinstance(prepared, PreparedContext) and prepared.receipt is not None
+            assert any(
+                group.family == "experience" and group.mode == "fts" for group in prepared.receipt.retrieval.searches
+            )
+            assert not embedding.queries
+
+    asyncio.run(scenario())
 
 
 def test_experience_hybrid_prepare_falls_back_on_unavailability() -> None:

@@ -22,13 +22,22 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from powercontext.artifacts import ArtifactRef
 from powercontext.artifacts.search import ArtifactSearchUnavailable
-from powercontext.builtin.artifacts.experience import ExperienceContent
+from powercontext.builtin.artifacts.experience import (
+    EXPERIENCE_VECTOR_CHANNELS,
+    EXPERIENCE_VECTOR_RECIPE,
+    ExperienceContent,
+)
 from powercontext.builtin.artifacts.memory import EmbeddingProfile
 from powercontext.builtin.persistence.codec import load_model, stored_bytes
 
+REQUIRED_EXPERIENCE_CHANNELS_SQL = " UNION ALL ".join(
+    f"SELECT '{channel}' AS channel" for channel in EXPERIENCE_VECTOR_CHANNELS
+)
+VALID_EXPERIENCE_CHANNELS_SQL = "(" + ", ".join(f"'{channel}'" for channel in EXPERIENCE_VECTOR_CHANNELS) + ")"
+
 
 def experience_profile_fingerprint(profile: EmbeddingProfile) -> str:
-    return hashlib.sha256(profile.model_dump_json().encode()).hexdigest()
+    return hashlib.sha256(f"{EXPERIENCE_VECTOR_RECIPE}\n{profile.model_dump_json()}".encode()).hexdigest()
 
 
 class ExperienceVectorIndex(ABC):
@@ -43,7 +52,13 @@ class ExperienceVectorIndex(ABC):
 
     @abstractmethod
     async def replace(
-        self, connection: AsyncConnection, scope: str, ref: ArtifactRef, vector: tuple[float, ...], input_hash: str
+        self,
+        connection: AsyncConnection,
+        scope: str,
+        ref: ArtifactRef,
+        channel: str,
+        vector: tuple[float, ...],
+        input_hash: str,
     ) -> None: ...
 
     @abstractmethod
@@ -68,11 +83,13 @@ class ExperienceVectorIndex(ABC):
                 "SELECT h.scope_id,h.artifact_id,h.revision,a.content FROM pc_artifact_heads h "  # noqa: S608 -- Fixed backend predicate.
                 "JOIN pc_artifacts a ON a.scope_id=h.scope_id AND a.family=h.family "
                 "AND a.artifact_id=h.artifact_id AND a.revision=h.revision "
-                "LEFT JOIN pc_experience_embeddings p ON p.scope_id=h.scope_id AND p.artifact_id=h.artifact_id "
-                "AND p.revision=h.revision AND p.profile_fingerprint=:profile "
-                f"AND {self.valid_embedding_sql} "
-                "WHERE h.family='experience' AND h.lifecycle_state='active' AND p.artifact_id IS NULL "
+                "WHERE h.family='experience' AND h.lifecycle_state='active' "
                 "AND (:scope IS NULL OR h.scope_id=:scope) "
+                f"AND EXISTS (SELECT 1 FROM ({REQUIRED_EXPERIENCE_CHANNELS_SQL}) c "
+                "WHERE NOT EXISTS (SELECT 1 FROM pc_experience_embeddings p "
+                "WHERE p.scope_id=h.scope_id AND p.artifact_id=h.artifact_id AND p.channel=c.channel "
+                "AND p.revision=h.revision AND p.profile_fingerprint=:profile "
+                f"AND {self.valid_embedding_sql})) "
                 "ORDER BY h.scope_id,h.artifact_id LIMIT :limit"
             ),
             {
@@ -97,9 +114,11 @@ class ExperienceVectorIndex(ABC):
         """Require vectors for active heads without loading content or invoking a model."""
         missing = await connection.scalar(
             text(
-                "SELECT 1 FROM pc_artifact_heads h LEFT JOIN pc_experience_embeddings p "  # noqa: S608 -- Fixed backend predicate.
-                "ON p.scope_id=h.scope_id AND p.artifact_id=h.artifact_id AND p.revision=h.revision "
-                f"AND p.profile_fingerprint=:profile AND {self.valid_embedding_sql} "
+                "SELECT 1 FROM pc_artifact_heads h "  # noqa: S608 -- Fixed backend predicate.
+                f"CROSS JOIN ({REQUIRED_EXPERIENCE_CHANNELS_SQL}) c "
+                "LEFT JOIN pc_experience_embeddings p "
+                "ON p.scope_id=h.scope_id AND p.artifact_id=h.artifact_id AND p.channel=c.channel "
+                f"AND p.revision=h.revision AND p.profile_fingerprint=:profile AND {self.valid_embedding_sql} "
                 "WHERE (:scope IS NULL OR h.scope_id=:scope) AND h.family='experience' "
                 "AND h.lifecycle_state='active' AND p.artifact_id IS NULL LIMIT 1"
             ),

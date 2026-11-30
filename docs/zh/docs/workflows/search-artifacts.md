@@ -105,8 +105,10 @@ Topic 和 Atomic 向量或混合检索还需要兼容的 Embedding 模型和索�
 （默认 `60`）和 `fusion.params.weights`（`text`、`vector`）在单次请求中覆盖部署默认权重。权重只能指定已启用通道，且总和必须为正。
 `min_score` 应用于归一化检索分数。显式向量和混合请求会返回模型或存储故障。
 
-文档向量在审批、直接写入、发布及合并/恢复提交前生成。精确 revision、Embedding 输入哈希、profile 指纹和向量
-持久化到 `pc_experience_embeddings`。发布在同一事务中更新权威 head、FTS 投影和向量投影。生命周期变化会将非 active head
+文档向量在审批、直接写入、发布及合并/恢复提交前生成。每条 active Experience 会在 `pc_experience_embeddings` 中持久化两路正交向量：
+`trigger`（`failure.recall_cue`、可选 `symptom` 与 `situation`）和 `resolution`（`lesson`、`action` 与 `outcome`），
+分别记录精确 revision、Embedding 输入哈希、绑定配方的 profile 指纹和向量。向量检索按同一条 Experience 取最小 L2 距离折叠为单个公开的 `vector` 通道。
+发布在同一事务中更新权威 head、FTS 投影和向量投影。生命周期变化会将非 active head
 从 sqlite-vec 辅助索引中移除；原生检索在选择候选前按精确 active head 过滤。
 检索时只生成查询向量，在同一快照中读取持久化索引；普通重启复用文档向量。
 
@@ -120,7 +122,9 @@ powercontext server experience-rebuild-projection --env-file /path/to/server.env
 
 此命令支持 SQLite、OceanBase 和 seekDB，为缺少向量或向量不匹配的 active revision 生成 Embedding，清理过期投影行并修复
 SQLite 辅助索引；原生索引由数据库维护。
-复用已匹配的文档向量。使用 `--scope-id` 可限定单个 Scope，省略时处理全库。`--batch-size` 默认沿用
+当 `trigger` 和 `resolution` 两路向量均完整，且匹配当前 active revision、向量配方和 Embedding profile 时，命令会跳过该条 Experience。
+任一路向量缺失或不匹配时，会重新生成并替换两路向量。
+使用 `--scope-id` 可限定单个 Scope，省略时处理全库。`--batch-size` 默认沿用
 `inference.embedding_batch_size`。JSON 结果中的 `rebuilt` 和 `ready` 对应所选 Scope 或全库。
 已完成的批次在中断后保留，再次运行会补齐剩余部分。
 目标数据库必须已存在；托管数据库重建前需完成尚未结束的迁移或归档恢复。
@@ -131,7 +135,7 @@ OceanBase 需要传入 `--evidence-dir /path/to/evidence --lock-coordination sin
 嵌入式 seekDB 使用本地存储锁，证据目录默认为同级 `.pc-migration-state` 目录；若迁移使用了自定义目录，需传入对应的 `--evidence-dir`。
 OceanBase 维护会验证两条连接是否到达同一数据库，并在每次事务开始和提交前校验协调锁。锁丢失后，下一批写入无法提交。
 向量投影不完整时返回 `ArtifactSearchUnavailable` 并提示重建命令，不会返回局部向量检索结果。
-托管数据库校验会拒绝不兼容的 profile 指纹和向量 schema。SQLite 还会检查向量字节长度，以及辅助索引行与匹配的 active Experience 投影是否一致。
+托管数据库校验会拒绝未知通道、不兼容的 profile 指纹和向量 schema。SQLite 还会检查向量字节长度，以及辅助索引行与匹配的 active Experience 投影是否一致。
 可移植归档恢复会在报告投影就绪前补齐 Experience 向量。
 文档 Embedding 用量归入 `experience_indexing`，查询 Embedding 用量归入 `experience_recall`。
 
