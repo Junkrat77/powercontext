@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -40,7 +39,6 @@ from sqlalchemy import (
     union_all,
 )
 from sqlalchemy.dialects.mysql import match
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from powercontext.artifacts import ArtifactRef
@@ -59,6 +57,7 @@ from powercontext.builtin.artifacts.topic_memory import (
 )
 from powercontext.builtin.persistence.oceanbase.fulltext_index import ensure_fulltext_index
 from powercontext.builtin.persistence.oceanbase.vector import OceanBaseVector
+from powercontext.builtin.persistence.oceanbase.vector_index import ensure_vector_index
 from powercontext.builtin.persistence.tables import (
     TOPIC_MEMORY_ACTIVE_CHUNKS_TABLE,
     TOPIC_MEMORY_ACTIVE_TOPICS_TABLE,
@@ -72,7 +71,6 @@ from powercontext.limits import MAX_ARTIFACT_ID_LENGTH, MAX_SCOPE_ID_LENGTH
 
 _TOPIC_FTS_INDEX = "ix_pc_topic_memory_active_topics_fts"
 _CHUNK_FTS_INDEX = "ix_pc_topic_memory_active_chunks_fts"
-_INDEX_DDL_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.6)
 _TOPIC_VECTOR_TABLE = "pc_topic_memory_vector_topics"
 _CHUNK_VECTOR_TABLE = "pc_topic_memory_vector_chunks"
 _TOPIC_VECTOR_INDEX = "ix_pc_topic_memory_vector_topics_embedding"
@@ -387,20 +385,7 @@ class OceanBaseTopicMemoryVectorIndex:
                     "vector",
                     f"OceanBase projection {table.name} uses {actual!r}; expected {expected}",
                 )
-        for attempt in range(len(_INDEX_DDL_RETRY_DELAYS) + 1):
-            try:
-                await connection.run_sync(lambda sync: self._topic_index.create(sync, checkfirst=True))
-            except OperationalError as error:
-                if (
-                    error.orig is None
-                    or not error.orig.args
-                    or error.orig.args[0] != 1205
-                    or attempt == len(_INDEX_DDL_RETRY_DELAYS)
-                ):
-                    raise
-                await asyncio.sleep(_INDEX_DDL_RETRY_DELAYS[attempt])
-            else:
-                return
+        await ensure_vector_index(connection, self._topic_index)
 
     async def validate_current(self, connection: AsyncConnection, /) -> None:
         await validate_current_topic_vectors(connection, self.topic_table, self.chunk_table, self._fingerprint)

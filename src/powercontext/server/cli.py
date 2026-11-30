@@ -32,9 +32,11 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from typing_extensions import override
 
+from powercontext.artifacts.search import ArtifactSearchUnavailable
 from powercontext.builtin.authz import PrincipalRef
 from powercontext.builtin.authz.composition import open_builtin_access_control
 from powercontext.builtin.authz.owner_recovery import OwnerRecovery
+from powercontext.builtin.inference import InferenceError
 from powercontext.builtin.persistence.bootstrap import (
     DatabaseAccessError,
     DatabaseCreationError,
@@ -59,6 +61,7 @@ from powercontext.builtin.runtime.atomic_memory_rebuild import rebuild_atomic_me
 from powercontext.builtin.runtime.composition import _embedding_models, open_builtin_runtime
 from powercontext.builtin.runtime.config import BuiltinConfig
 from powercontext.builtin.runtime.processing_registry import canonical_processing_manifest
+from powercontext.builtin.sources import validate_scope_id
 from powercontext.env_file import environment_context
 from powercontext.server import database_migration
 from powercontext.server.app import access_readiness_checks
@@ -573,6 +576,152 @@ def atomic_memory_rebuild_projection(
             _report_database_guidance(error)
     if not ready:
         raise typer.Exit(code=1)
+
+
+@app.command("experience-rebuild-projection")
+def experience_rebuild_projection(
+    env_file: Annotated[Path | None, typer.Option(help="Load the deployment's settings.")] = None,
+    maintenance_confirmed: Annotated[
+        bool, typer.Option(help="Confirm every API, host and Worker is stopped and input writes are paused.")
+    ] = False,
+    scope_id: Annotated[str | None, typer.Option(help="Rebuild one Scope; all Scopes when omitted.")] = None,
+    batch_size: Annotated[
+        int | None, typer.Option(min=1, help="Texts per batch; defaults to inference.embedding_batch_size.")
+    ] = None,
+    evidence_dir: database_migration.EvidenceDir = None,
+    lock_coordination: database_migration.LockCoordination = None,
+    acknowledge_previous_run: Annotated[
+        str | None, typer.Option(help="OceanBase token confirming the previous remote maintenance ended.")
+    ] = None,
+) -> None:
+    """Fill missing Experience vectors and repair their search projection offline."""
+    if not maintenance_confirmed:
+        raise typer.BadParameter("projection rebuild requires --maintenance-confirmed after stopping every writer")  # noqa: TRY003
+    if scope_id is not None:
+        try:
+            scope_id = validate_scope_id(scope_id)
+        except ValueError as error:
+            raise typer.BadParameter(str(error), param_hint="--scope-id") from error
+    env_file = resolve_server_environment_file(env_file, discover=True)
+    with database_migration._operator_errors(), server_settings_context(env_file=env_file) as settings:
+        try:
+            rebuilt = asyncio.run(
+                _experience_rebuild_projection(
+                    settings,
+                    scope_id=scope_id,
+                    batch_size=batch_size,
+                    evidence_dir=evidence_dir,
+                    lock_coordination=lock_coordination,
+                    acknowledge_previous_run=acknowledge_previous_run,
+                )
+            )
+        except (InferenceError, TimeoutError):
+            raise database_migration.MigrationError(
+                "experience_rebuild_failed",
+                "Experience projection rebuild could not complete. Check the embedding provider, configuration "
+                "and timeout, then rerun the command. Completed batches are retained.",
+            ) from None
+        except ArtifactSearchUnavailable as error:
+            raise database_migration.MigrationError("projection_verification_failed", error.reason) from error
+    typer.echo(json.dumps({"rebuilt": rebuilt, "ready": True, "scope_id": scope_id}))
+
+
+async def _experience_rebuild_projection(  # noqa: C901 -- Keep backend admission and offline repair in one operation.
+    settings: ServerSettings,
+    *,
+    scope_id: str | None,
+    batch_size: int | None,
+    evidence_dir: Path | None = None,
+    lock_coordination: str | None = None,
+    acknowledge_previous_run: str | None = None,
+) -> int:
+    from powercontext.builtin.persistence.database import AsyncDatabase
+    from powercontext.builtin.persistence.dream_schema import check_dream_schema
+    from powercontext.builtin.persistence.experience_vectors import ExperienceVectorIndex
+    from powercontext.builtin.persistence.migrations.locking import local_migration_lock
+    from powercontext.builtin.persistence.migrations.server_readiness import (
+        _check_sqlite_startup_history,
+        check_server_layout,
+    )
+    from powercontext.builtin.persistence.oceanbase.experience_vectors import OceanBaseExperienceVectorIndex
+    from powercontext.builtin.persistence.sqlite.experience_vectors import SQLiteExperienceVectorIndex
+    from powercontext.builtin.persistence.sqlite.profile import _configure_sqlite, _create_sqlite_engine
+    from powercontext.builtin.runtime.composition import _usage_reporting_embedding_model
+    from powercontext.builtin.runtime.relational import RelationalContexts
+    from powercontext.server.experience_rebuild import open_native_experience_rebuild
+
+    config = settings.database
+    async with AsyncExitStack() as resources:
+        if isinstance(config, SQLiteConfig):
+            if not config.is_persistent or make_url(config.url).query:
+                raise typer.BadParameter("Experience projection rebuild requires a regular persistent SQLite file URL")  # noqa: TRY003
+            url = make_url(config.url)
+            target = await asyncio.to_thread(Path(url.database or "").resolve)
+            if not await asyncio.to_thread(target.is_file):
+                raise database_migration.MigrationError(
+                    "invalid_target", "Experience projection rebuild requires an existing SQLite database file."
+                )
+            resources.enter_context(local_migration_lock(target))
+            engine = _create_sqlite_engine(
+                url.set(database=target.as_uri(), query={"mode": "rw", "uri": "true"}), hide_parameters=True
+            )
+            _configure_sqlite(engine, config, load_vector_extension=True)
+            database = AsyncDatabase.own(engine)
+            resources.push_async_callback(database.close)
+        else:
+            database = await resources.enter_async_context(
+                open_native_experience_rebuild(
+                    config,
+                    evidence_dir=evidence_dir,
+                    lock_coordination=lock_coordination,
+                    acknowledge_previous_run=acknowledge_previous_run,
+                )
+            )
+        source, _readiness = await _embedding_models(settings.inference, resources, None)
+        model = _usage_reporting_embedding_model(source)
+        if model is None or model.profile.normalization != "unit":
+            raise typer.BadParameter("Experience projection rebuild requires a unit-normalized embedding model")  # noqa: TRY003
+        vectors: ExperienceVectorIndex = (
+            SQLiteExperienceVectorIndex(model.profile)
+            if isinstance(config, SQLiteConfig)
+            else OceanBaseExperienceVectorIndex(model.profile)
+        )
+        async with database.transaction() as connection:
+            if isinstance(config, SQLiteConfig):
+                await connection.exec_driver_sql("BEGIN IMMEDIATE")
+            managed = await connection.run_sync(lambda sync: inspect(sync).has_table("pc_schema_revision"))
+            if managed:
+                bundle = await connection.run_sync(check_server_layout)
+                if isinstance(config, SQLiteConfig):
+                    await connection.run_sync(_check_sqlite_startup_history, bundle)
+                pending_restore = await connection.exec_driver_sql(
+                    "SELECT 1 FROM pc_portable_restore_receipts WHERE projections_ready = false LIMIT 1"
+                )
+                if pending_restore.first() is not None:
+                    raise database_migration.MigrationError(
+                        "recovery_required", "Finish archive restore before rebuilding Experience projections."
+                    )
+                if bundle.vector_profile is None or bundle.vector_profile.profile != model.profile:
+                    raise database_migration.MigrationError(
+                        "embedding_profile_mismatch",
+                        "Complete the managed storage profile migration before rebuilding Experience vectors.",
+                    )
+            else:
+                await connection.run_sync(check_dream_schema)
+                if not isinstance(config, SQLiteConfig):
+                    await vectors.initialize(connection)
+            await vectors.rebuild_helper(connection, scope_id=scope_id)
+        contexts = RelationalContexts(
+            database=database,
+            experience_vectors=vectors,
+            embedding_model=model,
+            experience_embedding_batch_size=batch_size or settings.inference.embedding_batch_size,
+        )
+        resources.push_async_callback(contexts.aclose_usage_recorder)
+        rebuilt = await contexts.experience_publisher.backfill(database, scope_id=scope_id)
+        async with database.transaction() as connection:
+            await vectors.validate_current(connection, scope_id=scope_id)
+        return rebuilt
 
 
 @app.command("access-ownership-migrate")

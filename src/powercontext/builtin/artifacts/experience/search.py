@@ -19,21 +19,89 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic_core import InitErrorDetails
+from typing_extensions import override
 
 from powercontext.artifacts import ArtifactRef
+from powercontext.artifacts.fusion import FusionSelection, RrfParameters, parse_fusion_parameters
 from powercontext.artifacts.search import ArtifactSearchMatch, ArtifactSearchQuery, ChannelScore
 from powercontext.builtin.artifacts.experience.models import Experience, ExperienceContent
-from powercontext.builtin.artifacts.search import AdmissionCounts, EmptyFilters, LexicalSearchAdmission, analyze_text
+from powercontext.builtin.artifacts.memory.models import MemoryQueryEmbedding
+from powercontext.builtin.artifacts.search import (
+    DEFAULT_ADMISSION_FLOOR,
+    AdmissionCounts,
+    AdmissionFloor,
+    EmptyFilters,
+    LexicalSearchAdmission,
+    analyze_text,
+)
+
+
+class ExperienceSearchAdmission(LexicalSearchAdmission):
+    """Independent lexical and semantic admission for Experience search."""
+
+    min_semantic_similarity: float = Field(
+        default=DEFAULT_ADMISSION_FLOOR.min_semantic_similarity, ge=-1, le=1, allow_inf_nan=False
+    )
+
+    @override
+    def as_floor(self) -> AdmissionFloor:
+        return AdmissionFloor(self.lexical_coverage, self.lexical_min_matched_terms, self.min_semantic_similarity)
 
 
 class ExperienceSearchRequest(ArtifactSearchQuery):
-    """Public text search controls for approved, active Experience heads."""
+    """Public search controls for approved, active Experience heads."""
 
-    mode: Literal["text"] | None = None
+    mode: Literal["text", "vector", "hybrid"] = "text"
     filters: EmptyFilters = Field(default_factory=EmptyFilters)
-    admission: LexicalSearchAdmission = Field(default_factory=LexicalSearchAdmission)
+    admission: ExperienceSearchAdmission = Field(default_factory=ExperienceSearchAdmission)
     min_score: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    fusion: FusionSelection | None = None
+
+    def fusion_parameters(self) -> RrfParameters:
+        if self.fusion is not None and self.fusion.method != "rrf":
+            raise _search_error(("fusion", "method"), "Experience supports only rrf fusion")
+        try:
+            return RrfParameters() if self.fusion is None else parse_fusion_parameters(self.fusion)
+        except ValidationError as error:
+            errors: list[InitErrorDetails] = []
+            for detail in error.errors(include_url=False):
+                item: InitErrorDetails = {
+                    "type": detail["type"],
+                    "loc": ("fusion", "params", *detail["loc"]),
+                    "input": None,
+                }
+                if "ctx" in detail:
+                    item["ctx"] = detail["ctx"]
+                errors.append(item)
+            raise ValidationError.from_exception_data("ExperienceSearchRequest", errors) from None
+
+    @model_validator(mode="after")
+    def validate_controls(self) -> ExperienceSearchRequest:
+        if self.mode == "text" and "min_semantic_similarity" in self.admission.model_fields_set:
+            raise _search_error(
+                ("admission", "min_semantic_similarity"), "semantic admission requires vector or hybrid mode"
+            )
+        if self.mode == "vector":
+            for field in ("lexical_coverage", "lexical_min_matched_terms"):
+                if field in self.admission.model_fields_set:
+                    raise _search_error(("admission", field), "lexical admission requires text or hybrid mode")
+        enabled = ("text", "vector") if self.mode == "hybrid" else (self.mode,)
+        params = self.fusion_parameters()
+        for name in params.weights:
+            if name not in enabled:
+                raise _search_error(("fusion", "params", "weights", name), "fusion weights must name enabled channels")
+        if not any(params.weights.get(name, 1.0) > 0 for name in enabled):
+            raise _search_error(("fusion", "params", "weights"), "enabled channels must have positive total weight")
+        return self
+
+
+def _search_error(path: tuple[str | int, ...], message: str) -> ValidationError:
+    return ValidationError.from_exception_data(
+        "ExperienceSearchRequest",
+        [{"type": "value_error", "loc": path, "input": None, "ctx": {"error": ValueError(message)}}],
+    )
 
 
 @dataclass(frozen=True)
@@ -50,6 +118,10 @@ class ExperienceSearchOutcome:
     matches: tuple[ArtifactSearchMatch, ...] = ()
     artifacts: tuple[Experience, ...] = ()
     mode: Literal["fts", "vector", "hybrid"] | None = None
+    query_embedding: MemoryQueryEmbedding | None = None
+    embedding_calls: int = 0
+    embedding_wait_seconds: float = 0.0
+    embedding_fallback: str | None = None
 
 
 class ExperienceSearchHit(BaseModel):

@@ -35,7 +35,7 @@ Content-Type: application/json
 
 | Family | 统一检索 | 模式与默认策略 | 检索内容 |
 | --- | --- | --- | --- |
-| `experience` | 支持 | `text`；省略模式时使用文本检索 | 已批准、处于 active 状态的 Experience head |
+| `experience` | 支持 | 默认 `text`，配置 Embedding 的 SQLite、OceanBase 和 seekDB 支持 `vector` 和 `hybrid` | 已批准、处于 active 状态的 Experience head |
 | `skill` | 支持 | `text`；省略模式时使用文本检索 | 已批准、处于 active 状态的托管 Skill head；不检索外部 Skill 目录 |
 | `topic-memory` | 支持 | `text`、`vector`、`hybrid`；配置 Embedding 时默认混合检索，否则默认文本检索 | Topic Memory 当前 head，分别检索标题/摘要和详情通道 |
 | `atomic-memory` | 支持 | `text`、`vector`、`hybrid`；默认文本检索 | 可读取 Scope 内处于 active 状态的独立 Atomic Memory head |
@@ -58,11 +58,11 @@ Topic 和 Atomic 向量或混合检索还需要兼容的 Embedding 模型和索�
 | `admission` | 可省略的对象 | 决定检索到的候选能否参与评分；字段见下文。 |
 | `min_score` | 可省略的有限数值，范围 `[0, 1]` | 只保留归一化检索分数不低于该值的结果；省略时不设评分阈值。 |
 | `include_scores` | 布尔值，默认 `false` | 在结果中附加检索分数和实际存在的通道原分。 |
-| `fusion` | 可省略的对象 | Topic 和 Atomic 开放 `rrf`，见[融合算法与参数](search-fusion.md)。 |
+| `fusion` | 可省略的对象 | Experience、Topic 和 Atomic 开放 `rrf`，见[融合算法与参数](search-fusion.md)。 |
 
 使用默认值时省略对应字段。显式 `null`、未知字段、数字字符串、数值字段中的布尔值均会被拒绝。
 `limit` 必须是整数，`include_scores` 必须是 JSON 布尔值。请求参数 `rerank` 和 `weighted_score` 融合方法
-均未开放。Experience 和 Skill 不接受 `fusion`。
+均未开放。Skill 不接受 `fusion`。
 
 准入和评分完成后，先应用 `min_score`，再截取最终 `limit`。阈值过滤后不会用更低分的候选补齐数量。
 开启评分只增加响应元数据，不改变候选准入、结果身份、顺序或阈值行为。
@@ -91,6 +91,55 @@ Topic 和 Atomic 向量或混合检索还需要兼容的 Embedding 模型和索�
 归一化评分为 `relevance / (1 + relevance)`。SQLite 的 relevance 为 BM25 原分取负，OceanBase 的 relevance
 为 MATCH 原分。两个 backend 都返回 `[0, 1]` 范围的分数，但标尺不同。请根据实际 backend 和查询样本选择
 `min_score`，没有可跨 backend 直接套用的统一推荐阈值。
+
+## Experience 向量与混合检索
+
+在 SQLite、OceanBase 或 seekDB 上配置单位归一化的 [Embedding 模型](configure-vector-search.md)，然后在 Experience 检索请求中传入
+`"mode": "vector"` 或 `"mode": "hybrid"`。`text` 通道使用 SQLite FTS5 或原生 FULLTEXT，并遵循上述词法准入规则。
+`vector` 通道在 SQLite 上使用 sqlite-vec 精确 L2 距离，在 OceanBase/seekDB 上使用原生 VECTOR/HNSW 近似 L2 检索，
+候选的余弦相似度须达到 `admission.min_semantic_similarity`（默认 `0.3`，范围 `[-1, 1]`）。
+此字段适用于向量和混合模式。向量模式只搜索 vector 通道，混合模式中 Experience 通过任一通道即可进入排序。
+
+混合模式未传 `fusion` 时，两路排名按部署级召回通道权重（`recall_fts_weight` 和 `recall_vector_weight`，默认等权）参与归一化 RRF。
+将 `fusion.method` 设为 `"rrf"`，可通过 `fusion.params.rank_constant`
+（默认 `60`）和 `fusion.params.weights`（`text`、`vector`）在单次请求中覆盖部署默认权重。权重只能指定已启用通道，且总和必须为正。
+`min_score` 应用于归一化检索分数。显式向量和混合请求会返回模型或存储故障。
+
+文档向量在审批、直接写入、发布及合并/恢复提交前生成。精确 revision、Embedding 输入哈希、profile 指纹和向量
+持久化到 `pc_experience_embeddings`。发布在同一事务中更新权威 head、FTS 投影和向量投影。生命周期变化会将非 active head
+从 sqlite-vec 辅助索引中移除；原生检索在选择候选前按精确 active head 过滤。
+检索时只生成查询向量，在同一快照中读取持久化索引；普通重启复用文档向量。
+
+已有托管数据库需要通过常规 `db-migrate` 流程执行 schema 迁移（开发期间注册在累计迁移 `000` 中）。
+启动不会调用 Embedding 模型构建 Experience 向量。历史 Experience 缺少向量不会阻塞启动、文本检索或默认 Prepare 召回。
+使用向量或混合检索前，停止所有写入进程，然后显式补齐向量：
+
+```bash
+powercontext server experience-rebuild-projection --env-file /path/to/server.env --maintenance-confirmed
+```
+
+此命令支持 SQLite、OceanBase 和 seekDB，为缺少向量或向量不匹配的 active revision 生成 Embedding，清理过期投影行并修复
+SQLite 辅助索引；原生索引由数据库维护。
+复用已匹配的文档向量。使用 `--scope-id` 可限定单个 Scope，省略时处理全库。`--batch-size` 默认沿用
+`inference.embedding_batch_size`。JSON 结果中的 `rebuilt` 和 `ready` 对应所选 Scope 或全库。
+已完成的批次在中断后保留，再次运行会补齐剩余部分。
+目标数据库必须已存在；托管数据库重建前需完成尚未结束的迁移或归档恢复。
+预期的后端、投影或模型故障会返回 `state: blocked` 的 JSON 结果，包含错误码和恢复指引，不输出 provider 错误详情。
+更换 Embedding profile 需要先执行部署的常规 profile 迁移，再重建向量。
+OceanBase 需要传入 `--evidence-dir /path/to/evidence --lock-coordination single-host`，复用 `db-migrate` 的固定协调宿主
+和证据目录。远程维护中断后，仅在确认该操作已结束时使用 `--acknowledge-previous-run TOKEN`。
+嵌入式 seekDB 使用本地存储锁，证据目录默认为同级 `.pc-migration-state` 目录；若迁移使用了自定义目录，需传入对应的 `--evidence-dir`。
+OceanBase 维护会验证两条连接是否到达同一数据库，并在每次事务开始和提交前校验协调锁。锁丢失后，下一批写入无法提交。
+向量投影不完整时返回 `ArtifactSearchUnavailable` 并提示重建命令，不会返回局部向量检索结果。
+托管数据库校验会拒绝不兼容的 profile 指纹和向量 schema。SQLite 还会检查向量字节长度，以及辅助索引行与匹配的 active Experience 投影是否一致。
+可移植归档恢复会在报告投影就绪前补齐 Experience 向量。
+文档 Embedding 用量归入 `experience_indexing`，查询 Embedding 用量归入 `experience_recall`。
+
+三个后端配置单位归一化的 Embedding 模型且当前 Scope 的 active Experience 向量完整时，Prepared Context 会自动对
+Experience 启用混合召回；否则使用文本召回。Prepare 使用共享的查询 Embedding 等待预算，预算用尽或模型暂时不可用时会回退到文本检索。
+如果某个 Scope 仍存在缺少匹配向量的历史 active Experience，Prepare 会直接使用文本召回且不调用 Embedding 模型，直到通过
+`experience-rebuild-projection` 补齐向量。配置 Embedding 模型后，Experience 写入和归档恢复会同步生成文档向量，
+增加模型调用以及写入和恢复延迟。
 
 ## Topic Memory 参数
 
@@ -214,14 +263,14 @@ Atomic 在单通道模式下也使用归一化 RRF。`min_score` 根据融合后
 | --- | --- | --- |
 | `sqlite_bm25` | SQLite FTS 的带符号 BM25 原分 | 越小越好；匹配分数为负数 |
 | `oceanbase_match` | OceanBase MATCH 相关性原分 | 越大越好 |
-| `l2_distance` | Topic 或 Atomic 向量 L2 距离 | 越小越好 |
+| `l2_distance` | Experience、Topic 或 Atomic 向量 L2 距离 | 越小越好 |
 
-Experience 和 Skill 的通道名为 `text`；Atomic 使用 `text` 和 `vector`；Topic 使用上表列出的四个通道名。
+Skill 使用 `text`。Experience 和 Atomic 根据模式使用 `text` 和/或 `vector`。Topic 使用上表列出的四个通道名。
 没有命中的通道不会出现，也不会补造 `0`。如果其他通道选中了同一个 Artifact，通过准入但权重为 `0` 的通道
 仍可出现在评分元数据中。Topic 详情原分对应各通道实际选出的代表分块。
 
-原分依赖 backend 和查询，不是跨查询、跨 backend 通用的相似度。Topic 和 Atomic 通道原分是 FTS 分数或向量距离，
-不是 RRF 贡献值。评分属于本次搜索响应，不修改已保存的 Artifact 正文或 lineage。
+原分依赖 backend 和查询，不是跨查询、跨 backend 通用的相似度。通道原分表示全文相关性或向量距离。
+评分属于本次搜索响应，不修改已保存的 Artifact 正文或 lineage。
 `include_scores: false` 时，响应省略 `scores`。
 
 ## 故障与原有接口

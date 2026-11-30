@@ -223,6 +223,7 @@ from powercontext.builtin.runtime.diagnostic_text import (
     topic_text,
 )
 from powercontext.builtin.runtime.errors import InvalidRuntimeRequestError, TopicMemoryProcessingUnavailableError
+from powercontext.builtin.runtime.experience_search import ExperienceArtifactSearcher
 from powercontext.builtin.runtime.extraction_diagnostics import ExtractionDiagnostics
 from powercontext.builtin.runtime.models import (
     BUILTIN_CONTEXT_FAMILIES,
@@ -476,10 +477,9 @@ class _ScopeRecallOutcome:
     experience: PreparedExperienceCandidates
     memory_admission: AdmissionCounts | None = None
     experience_admission: AdmissionCounts | None = None
-    memory_query_embedding: MemoryQueryEmbedding | None = None
+    query_embedding: MemoryQueryEmbedding | None = None
     memory_recoverable: bool = False
-    #: Non-null only when Atomic Memory wanted a vector and had to fall back to lexical.
-    memory_embedding_fallback: str | None = None
+    embedding_fallback: str | None = None
     embedding_calls: int = 0
     generation_calls: int = 0
 
@@ -505,12 +505,10 @@ def _degradation(current: str | None, observed: str | None) -> str | None:
 
 @dataclass
 class _EmbeddingBudget:
-    """What is left of one context preparation's budget for waiting on query embeddings.
+    """What is left of one context preparation's budget for waiting on embeddings.
 
-    Only the waits are charged, so database reads, Experience recall and reranking between two searches do not take a
-    later search's share. A spent budget is reached only through an embedding that timed out, which already recorded
-    the preparation's degradation cause, so a later search can skip its embedding without losing that cause. A spent
-    budget stops new embedding requests only: a query vector an earlier search obtained needs no wait and stays usable.
+    Only query embedding waits are charged. A later search can
+    skip new model requests after the budget is spent. It can still use a query vector from an earlier search.
     """
 
     remaining: float
@@ -2151,7 +2149,7 @@ class ScopedContextApplication:
                 embedding_budget=embedding_budget,
             )
             memory_recoverable |= outcome.memory_recoverable
-            degradation = _degradation(degradation, outcome.memory_embedding_fallback)
+            degradation = _degradation(degradation, outcome.embedding_fallback)
             memory_candidates.append(
                 replace(
                     outcome.memory,
@@ -2165,9 +2163,9 @@ class ScopedContextApplication:
                 else outcome.memory
             )
             experience_candidates.append(outcome.experience)
-            reuse[scope_id] = outcome.memory_query_embedding
-            if outcome.memory_query_embedding is not None:
-                shared_embedding = outcome.memory_query_embedding
+            reuse[scope_id] = outcome.query_embedding
+            if outcome.query_embedding is not None:
+                shared_embedding = outcome.query_embedding
             admissions.extend(
                 count for count in (outcome.memory_admission, outcome.experience_admission) if count is not None
             )
@@ -2312,8 +2310,17 @@ class ScopedContextApplication:
                 )
 
             experience_outcome = await self._recall_experience(
-                scope_id, request.query, experience_limit, admission, evidence, experience_requested
+                scope_id,
+                request.query,
+                experience_limit,
+                admission,
+                evidence,
+                experience_requested,
+                query_embedding=reuse,
+                allow_embedding=allow_embedding and embedding_budget.remaining > 0,
+                embedding_timeout_seconds=embedding_budget.remaining,
             )
+            embedding_budget.spend(experience_outcome.embedding_wait_seconds)
         return _ScopeRecallOutcome(
             memory=PreparedMemoryCandidates(
                 scope_id=scope_id,
@@ -2326,10 +2333,10 @@ class ScopedContextApplication:
                 if experience_outcome.admission is None
                 else replace(experience_outcome.admission, scope_id=scope_id)
             ),
-            memory_query_embedding=reuse,
+            query_embedding=experience_outcome.query_embedding or reuse,
             memory_recoverable=memory_recoverable,
-            memory_embedding_fallback=memory_embedding_fallback,
-            embedding_calls=memory_embedding_calls,
+            embedding_fallback=_degradation(memory_embedding_fallback, experience_outcome.embedding_fallback),
+            embedding_calls=memory_embedding_calls + experience_outcome.embedding_calls,
             generation_calls=memory_generation_calls,
         )
 
@@ -2341,6 +2348,10 @@ class ScopedContextApplication:
         admission: AdmissionFloor | None,
         evidence: ReceiptEvidence | None,
         requested: bool,
+        *,
+        query_embedding: MemoryQueryEmbedding | None,
+        allow_embedding: bool,
+        embedding_timeout_seconds: float,
     ) -> ExperienceSearchOutcome:
         if evidence is not None and requested:
             evidence.active_stage = "experience.search"
@@ -2357,7 +2368,22 @@ class ScopedContextApplication:
                 outcome = ExperienceSearchOutcome()
             else:
                 try:
-                    if admission is None:
+                    hybrid = self._runtime._experience_hybrid_searcher
+                    if hybrid is not None:
+                        async with self._runtime._scoped_operation(
+                            scope_id, embedding_purpose=ModelUsagePurpose.EXPERIENCE_RECALL
+                        ):
+                            outcome = await hybrid.recall_hybrid(
+                                scope_id,
+                                query,
+                                limit,
+                                admission=admission,
+                                query_embedding=query_embedding,
+                                allow_embedding=allow_embedding,
+                                embedding_timeout_seconds=embedding_timeout_seconds,
+                                execution_context=_PREPARE_ATOMIC_CONTEXT.get(),
+                            )
+                    elif admission is None:
                         outcome = await reader(scope_id, query, limit)
                     else:
                         outcome = await reader(scope_id, query, limit, admission=admission)
@@ -2381,6 +2407,7 @@ class ScopedContextApplication:
                 "experience",
                 outcome.mode if reader is not None and limit > 0 else None,
                 "completed" if reader is not None and limit > 0 else "not_run",
+                outcome.embedding_fallback or "none",
                 scope_id=scope_id,
                 result_count=len(outcome.hits),
                 configured=reader is not None,
@@ -4191,6 +4218,9 @@ class ScopedArtifactMergeApplication:
         self._scoped = application.for_scope(scope_id, family)
         self.scope_id = self._scoped.scope_id
         self.family = family
+        self._embedding_purpose = (
+            ModelUsagePurpose.EXPERIENCE_INDEXING if family == "experience" else ModelUsagePurpose.MEMORY_INDEXING
+        )
 
     @staticmethod
     def _context(context: Any) -> Any:
@@ -4215,7 +4245,7 @@ class ScopedArtifactMergeApplication:
         lineage: ArtifactLineage | None = None,
         context: Any = None,
     ) -> ArtifactMergeMutationResult:
-        async with self._runtime._scoped_operation(self.scope_id, embedding_purpose=ModelUsagePurpose.MEMORY_INDEXING):
+        async with self._runtime._scoped_operation(self.scope_id, embedding_purpose=self._embedding_purpose):
             return await self._scoped.merge(
                 inputs, content, artifact_id=artifact_id, lineage=lineage, context=self._context(context)
             )
@@ -4223,7 +4253,7 @@ class ScopedArtifactMergeApplication:
     async def forget(
         self, artifact_id: str, *, expected_revision: int, expected_state_version: int, context: Any = None
     ) -> ArtifactMergeMutationResult:
-        async with self._runtime._scoped_operation(self.scope_id, embedding_purpose=ModelUsagePurpose.MEMORY_INDEXING):
+        async with self._runtime._scoped_operation(self.scope_id, embedding_purpose=self._embedding_purpose):
             return await self._scoped.forget(
                 artifact_id,
                 expected_revision=expected_revision,
@@ -4253,7 +4283,7 @@ class ScopedArtifactMergeApplication:
         preview_token: str | None = None,
         context: Any = None,
     ) -> ArtifactMergeMutationResult:
-        async with self._runtime._scoped_operation(self.scope_id, embedding_purpose=ModelUsagePurpose.MEMORY_INDEXING):
+        async with self._runtime._scoped_operation(self.scope_id, embedding_purpose=self._embedding_purpose):
             return await self._scoped.restore(
                 artifact_id,
                 operation=operation,
@@ -4475,6 +4505,7 @@ class BuiltinRuntime:
         topic_memory_search_observer: TopicMemorySearchObserver | None = None,
         topic_memory_searcher: TopicMemorySearcher | None = None,
         artifact_search: ArtifactSearchService | None = None,
+        experience_hybrid_searcher: ExperienceArtifactSearcher | None = None,
         external_skill_registry: ExternalSkillRegistryFactory | None = None,
         external_skill_importer: ExternalSkillImporter | None = None,
         skill_publication_service: SkillPublicationServiceFactory | None = None,
@@ -4559,6 +4590,7 @@ class BuiltinRuntime:
                 observer=topic_memory_search_observer,
             )
         self._artifact_search = artifact_search
+        self._experience_hybrid_searcher = experience_hybrid_searcher
         self._external_skill_registry = external_skill_registry
         self._external_skill_importer = external_skill_importer
         self._skill_publication_service = skill_publication_service

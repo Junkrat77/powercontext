@@ -479,9 +479,10 @@ async def search_approved_artifact_rows(
         )
     rejected = (
         (
-            " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 1 FROM "
-            "(SELECT 1 WHERE (SELECT COUNT(*) FROM raw_probe) > "
-            "(SELECT COUNT(*) FROM qualified_probe)) AS rejected"
+            " UNION ALL SELECT rejected.artifact_id, rejected.revision, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 1 "
+            "FROM (SELECT r.artifact_id, r.revision FROM raw_probe AS r "
+            "LEFT JOIN qualified_probe AS q ON q.projection_id=r.projection_id "
+            "WHERE q.projection_id IS NULL LIMIT 1) AS rejected"
         )
         if family == Experience.family and prefix
         else ""

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -27,11 +28,15 @@ from powercontext.artifacts.search import (
     ArtifactSearchExecutionContext,
     ArtifactSearchMatch,
     ArtifactSearchQuery,
+    ArtifactSearchUnavailable,
     ArtifactSearchUnsupported,
 )
-from powercontext.builtin.artifacts.experience import ExperienceContent
+from powercontext.builtin.artifacts.experience import ExperienceContent, ExperienceSearchRequest
+from powercontext.builtin.artifacts.memory import EmbeddingProfile
+from powercontext.builtin.artifacts.memory.models import MemoryQueryEmbedding
 from powercontext.builtin.artifacts.search import InvalidSearchScore
 from powercontext.builtin.artifacts.skill import Skill, SkillContent, SkillSearchHit
+from powercontext.builtin.inference import EmbeddingResult, InferenceUnavailableError, InferenceUsage
 from powercontext.builtin.persistence.artifact_governance import ArtifactGovernance, ArtifactLifecycleState
 from powercontext.builtin.persistence.experience_index import NoExperienceIndex
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
@@ -41,11 +46,17 @@ from powercontext.builtin.runtime import (
     BuiltinConfig,
     BuiltinRuntime,
     CaptureSource,
+    ContextAssembly,
+    ContextAssemblySection,
     GetExperienceRequest,
     GetSkillRequest,
+    InferenceConfig,
+    PrepareContextRequest,
+    PreparedContext,
     ProposeExperienceRequest,
     ProposeSkillRequest,
     RuntimeCapabilities,
+    RuntimeConfig,
     open_builtin_contexts,
     open_builtin_runtime,
 )
@@ -92,6 +103,562 @@ async def _approve(runtime: BuiltinRuntime, scope: str, family: str, marker: str
     )
     assert approved.result_artifact is not None
     return approved.result_artifact, source.source_ref
+
+
+class _ExperienceEmbedding:
+    profile = EmbeddingProfile(profile_id="experience-test", model="fixture", dimension=3)
+
+    def __init__(self) -> None:
+        self.documents: list[str] = []
+        self.queries: list[str] = []
+        self.unavailable = False
+
+    async def embed(self, texts: tuple[str, ...], /) -> EmbeddingResult:
+        self.documents.extend(texts)
+        return EmbeddingResult(
+            vectors=tuple(
+                (2.0, 0.0, 0.0) if "compatible" in item or "undo deployment" in item else (0.0, 1.0, 0.0)
+                for item in texts
+            ),
+            usage=InferenceUsage(requests=1, input_tokens=7 * len(texts)),
+        )
+
+    async def embed_query(self, texts: tuple[str, ...], /) -> EmbeddingResult:
+        self.queries.extend(texts)
+        if self.unavailable:
+            raise InferenceUnavailableError("embed")
+        return EmbeddingResult(
+            vectors=((3.0, 0.0, 0.0),) * len(texts), usage=InferenceUsage(requests=1, input_tokens=3 * len(texts))
+        )
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "seekdb"])
+def test_experience_hybrid_ranks_both_channels(tmp_path, backend) -> None:
+    from powercontext.builtin.persistence.seekdb import SeekDBConfig
+
+    if backend == "seekdb":
+        pytest.importorskip("pylibseekdb")
+    config = BuiltinConfig(database=SQLiteConfig() if backend == "sqlite" else SeekDBConfig(path=tmp_path / "native"))
+
+    async def scenario() -> None:
+        embedding = _ExperienceEmbedding()
+        async with open_builtin_runtime(config, embedding_model=embedding) as runtime:
+            scope = await _scope(runtime)
+            both, _ = await _approve(runtime, scope, "experience", "rollback compatible")
+            lexical, _ = await _approve(runtime, scope, "experience", "rollback procedure")
+            semantic, _ = await _approve(runtime, scope, "experience", "undo deployment")
+            usage = (await runtime.statistics.for_scope(scope).overview()).usage
+            indexing = next(item for item in usage.by_purpose if item.purpose == "experience_indexing")
+            assert indexing.embedding.requests == 3
+            assert indexing.embedding.input_tokens == 21
+            application = runtime.artifacts.for_scope(scope)
+            request = {"query": "rollback", "mode": "hybrid", "include_scores": True}
+
+            result = await application.search("experience", request)
+            assert result.matches[0].artifact_ref == both
+            assert {match.artifact_ref.artifact_id for match in result.matches} == {
+                both.artifact_id,
+                semantic.artifact_id,
+                lexical.artifact_id,
+            }
+            assert [match.artifact_ref for match in result.matches] == [item.as_ref() for item in result.artifacts]
+            scores = {match.artifact_ref.artifact_id: set(match.channel_scores or {}) for match in result.matches}
+            assert scores == {
+                both.artifact_id: {"text", "vector"},
+                semantic.artifact_id: {"vector"},
+                lexical.artifact_id: {"text"},
+            }
+            assert len(embedding.documents) == 3
+
+            vector = await application.search("experience", {**request, "mode": "vector"})
+            assert {match.artifact_ref.artifact_id for match in vector.matches} == {
+                both.artifact_id,
+                semantic.artifact_id,
+            }
+            assert all(set(match.channel_scores or {}) == {"vector"} for match in vector.matches)
+            weighted = await application.search(
+                "experience", {**request, "fusion": {"method": "rrf", "params": {"weights": {"text": 0, "vector": 1}}}}
+            )
+            assert {match.artifact_ref.artifact_id for match in weighted.matches} == {
+                both.artifact_id,
+                semantic.artifact_id,
+            }
+            assert (await application.search("experience", {**request, "min_score": 0.75})).matches == result.matches[
+                :1
+            ]
+            assert len(embedding.documents) == 3
+
+    asyncio.run(scenario())
+
+
+def test_experience_hybrid_authorizes_once_with_and_without_embedding_reuse() -> None:
+    class Access:
+        reads = 0
+        audits = 0
+
+        async def require_scope_read(self, *args, **kwargs):
+            self.reads += 1
+
+        @asynccontextmanager
+        async def defer_decision_audit(self):
+            self.audits += 1
+            yield
+
+    async def scenario() -> None:
+        embedding = _ExperienceEmbedding()
+        config = BuiltinConfig(database=SQLiteConfig())
+        async with open_builtin_runtime(config, embedding_model=embedding) as runtime:
+            scope = await _scope(runtime)
+            await _approve(runtime, scope, "experience", "undo deployment")
+            access = Access()
+            context = ArtifactSearchExecutionContext(access=cast(Any, access))
+            await runtime.artifacts.for_scope(scope).search(
+                "experience", {"query": "rollback", "mode": "hybrid"}, execution_context=context
+            )
+            assert (access.reads, access.audits) == (1, 1)
+            searcher = runtime._experience_hybrid_searcher
+            assert searcher is not None
+            outcome = await searcher.recall_hybrid(
+                scope,
+                "rollback",
+                10,
+                admission=None,
+                query_embedding=MemoryQueryEmbedding((1.0, 0.0, 0.0), embedding.profile),
+                allow_embedding=False,
+                embedding_timeout_seconds=0,
+                execution_context=context,
+            )
+            assert outcome.hits and outcome.embedding_calls == 0
+            assert (access.reads, access.audits) == (2, 2)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("marker", "query"), [("rollback procedure", "rollback"), ("rollback compatible", "rollback deployment migration")]
+)
+def test_experience_hybrid_admission_counts_distinct_artifacts(marker, query) -> None:
+    async def scenario() -> None:
+        config = BuiltinConfig(database=SQLiteConfig())
+        async with open_builtin_runtime(config, embedding_model=_ExperienceEmbedding()) as runtime:
+            scope = await _scope(runtime)
+            await _approve(runtime, scope, "experience", marker)
+            searcher = runtime._experience_hybrid_searcher
+            assert searcher is not None
+            result = await searcher.search(scope, ExperienceSearchRequest(query=query, mode="hybrid"))
+            assert result.admission is not None
+            assert (result.admission.retrieved, result.admission.admitted, result.admission.rejected) == (1, 1, 0)
+
+    asyncio.run(scenario())
+
+
+def test_experience_archive_restore_is_vector_ready(tmp_path) -> None:
+    class SingleTextEmbedding(_ExperienceEmbedding):
+        async def embed(self, texts: tuple[str, ...], /) -> EmbeddingResult:
+            assert len(texts) <= 1
+            return await super().embed(texts)
+
+    async def scenario() -> None:
+        config = BuiltinConfig(database=SQLiteConfig(), inference=InferenceConfig(embedding_batch_size=1))
+        archive = tmp_path / "experience.pcb"
+        async with open_builtin_runtime(config, embedding_model=SingleTextEmbedding()) as source:
+            scope = await _scope(source)
+            original, _ = await _approve(source, scope, "experience", "undo deployment")
+            second, _ = await _approve(source, scope, "experience", "rollback compatible")
+
+            async def authorize(scopes: tuple[str, ...]) -> None:
+                assert scopes == (scope,)
+
+            assert source.archive is not None
+            await source.archive.export([scope], archive, authorize=authorize)
+        async with open_builtin_runtime(config, embedding_model=SingleTextEmbedding()) as target:
+            assert target.archive is not None
+            restored = await target.archive.restore(archive)
+            assert restored.projections_ready
+            result = await target.artifacts.for_scope(scope).search(
+                "experience", {"query": "rollback", "mode": "vector"}
+            )
+            assert {(match.artifact_ref.artifact_id, match.artifact_ref.revision) for match in result.matches} == {
+                (original.artifact_id, original.revision),
+                (second.artifact_id, second.revision),
+            }
+            usage = (await target.statistics.for_scope(scope).overview()).usage
+            indexing = next(item for item in usage.by_purpose if item.purpose == "experience_indexing")
+            assert indexing.embedding.requests == 2
+            assert indexing.embedding.input_tokens == 14
+
+    asyncio.run(scenario())
+
+
+def test_experience_missing_vectors_do_not_embed_on_startup(tmp_path) -> None:
+    async def scenario() -> None:
+        config = BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'experience.db'}"))
+        async with open_builtin_runtime(config) as runtime:
+            scope = await _scope(runtime)
+            original, _ = await _approve(runtime, scope, "experience", "rollback compatible")
+        embedding = _ExperienceEmbedding()
+        async with open_builtin_runtime(config, embedding_model=embedding) as runtime:
+            assert not embedding.documents and not embedding.queries
+            result = await runtime.artifacts.for_scope(scope).search("experience", {"query": "rollback"})
+            assert [match.artifact_ref for match in result.matches] == [original]
+            prepared = await runtime.context.for_scope(scope).prepare(
+                PrepareContextRequest(
+                    query="rollback",
+                    assembly=ContextAssembly(sections=(ContextAssemblySection(family="experience", limit=2),)),
+                    include_receipt=True,
+                )
+            )
+            assert isinstance(prepared, PreparedContext)
+            assert prepared.content is not None and "rollback compatible" in prepared.content
+            assert prepared.receipt is not None
+            assert any(
+                group.family == "experience" and group.mode == "fts" for group in prepared.receipt.retrieval.searches
+            )
+            assert not embedding.documents and not embedding.queries
+            for mode in ("vector", "hybrid"):
+                with pytest.raises(ArtifactSearchUnavailable, match="experience-rebuild-projection"):
+                    await runtime.artifacts.for_scope(scope).search("experience", {"query": "rollback", "mode": mode})
+        assert not embedding.documents and not embedding.queries
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope_id", ["", " \t "])
+def test_experience_projection_rebuild_cli_rejects_empty_scope(scope_id) -> None:
+    from typer.testing import CliRunner
+
+    from powercontext.cli.app import create_cli
+    from powercontext.server.cli import app
+
+    result = CliRunner().invoke(
+        create_cli([app]),
+        ["server", "experience-rebuild-projection", "--maintenance-confirmed", "--scope-id", scope_id],
+    )
+    assert result.exit_code == 2
+    assert "--scope-id" in result.output
+    assert "scope_id must not be empty" in result.output
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "seekdb"])
+@pytest.mark.parametrize("projection_state", ["missing", "outdated_profile"])
+def test_experience_projection_rebuild_cli(tmp_path, monkeypatch, projection_state, backend) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from powercontext.builtin.persistence.migrations.deployment import deployment_runner
+    from powercontext.builtin.persistence.seekdb import SeekDBConfig
+    from powercontext.cli.app import create_cli
+    from powercontext.server import cli as server_cli
+    from powercontext.server.settings import ServerSettings
+
+    if backend == "seekdb":
+        pytest.importorskip("pylibseekdb")
+
+    class SingleTextEmbedding(_ExperienceEmbedding):
+        async def embed(self, texts: tuple[str, ...], /) -> EmbeddingResult:
+            assert len(texts) <= 1
+            return await super().embed(texts)
+
+    embedding = SingleTextEmbedding()
+    database = tmp_path / "experience.db"
+    config = BuiltinConfig(
+        database=(
+            SQLiteConfig(url=f"sqlite+aiosqlite:///{database}") if backend == "sqlite" else SeekDBConfig(path=database)
+        )
+    )
+    runner = deployment_runner(
+        ServerSettings(database=config.database),
+        embedding_profile=embedding.profile,
+    )
+    plan = runner.plan(backup_policy="skip")
+    runner.apply(
+        plan_id=plan.plan_id, accepted=True, maintenance_confirmed=True, backup_policy="skip", accept_no_backup=True
+    )
+
+    async def seed():
+        async with open_builtin_runtime(config, embedding_model=embedding) as runtime:
+            scope = await _scope(runtime)
+            for marker in ("rollback compatible", "undo deployment"):
+                await _approve(runtime, scope, "experience", marker)
+            async with runtime.primary_database.transaction() as connection:
+                if projection_state == "missing":
+                    await connection.exec_driver_sql("DELETE FROM pc_experience_embeddings")
+                else:
+                    await connection.exec_driver_sql("UPDATE pc_experience_embeddings SET profile_fingerprint='old'")
+            return scope
+
+    scope = asyncio.run(seed())
+    embedding.documents.clear()
+    env_file = tmp_path / "server.env"
+    database_settings = (
+        f"POWERCONTEXT_SERVER_DATABASE_KIND=sqlite\nPOWERCONTEXT_SERVER_DATABASE_URL=sqlite+aiosqlite:///{database}\n"
+        if backend == "sqlite"
+        else f"POWERCONTEXT_SERVER_DATABASE_KIND=seekdb\nPOWERCONTEXT_SERVER_DATABASE_PATH={database}\n"
+    )
+    env_file.write_text(
+        database_settings + "POWERCONTEXT_SERVER_INFERENCE_EMBEDDING_BATCH_SIZE=1\n"
+        "POWERCONTEXT_SERVER_ACCESS_MODE=disabled\n",
+        encoding="utf-8",
+    )
+
+    async def embedding_models(*args, **kwargs):
+        return embedding, embedding
+
+    monkeypatch.setattr(server_cli, "_embedding_models", embedding_models)
+    cli = create_cli([server_cli.app])
+    arguments = ["server", "experience-rebuild-projection", "--env-file", str(env_file), "--scope-id", scope]
+    assert CliRunner().invoke(cli, arguments).exit_code == 2
+    assert not embedding.documents
+    result = CliRunner().invoke(cli, [*arguments, "--maintenance-confirmed"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"rebuilt": 2, "ready": True, "scope_id": scope}
+    assert len(embedding.documents) == 2
+    assert runner.verify().state == "ready"
+
+    async def reopened():
+        embedding.documents.clear()
+        embedding.queries.clear()
+        async with open_builtin_runtime(config, embedding_model=embedding) as runtime:
+            assert not embedding.documents and not embedding.queries
+            for mode in ("vector", "hybrid"):
+                result = await runtime.artifacts.for_scope(scope).search(
+                    "experience", {"query": "rollback", "mode": mode}
+                )
+                assert len(result.matches) == 2
+            prepared = await runtime.context.for_scope(scope).prepare(
+                PrepareContextRequest(
+                    query="rollback",
+                    assembly=ContextAssembly(sections=(ContextAssemblySection(family="experience", limit=2),)),
+                    include_receipt=True,
+                )
+            )
+            assert isinstance(prepared, PreparedContext)
+            assert prepared.content is not None and "undo deployment" in prepared.content
+            assert prepared.receipt is not None
+            assert any(
+                group.family == "experience" and group.mode == "hybrid" for group in prepared.receipt.retrieval.searches
+            )
+            usage = (await runtime.statistics.for_scope(scope).overview()).usage
+            indexing = next(item for item in usage.by_purpose if item.purpose == "experience_indexing")
+            assert indexing.embedding.requests == 4  # Two writes and two offline backfill requests.
+            assert not embedding.documents
+
+    asyncio.run(reopened())
+    result = CliRunner().invoke(
+        cli,
+        [
+            "server",
+            "experience-rebuild-projection",
+            "--env-file",
+            str(env_file),
+            "--maintenance-confirmed",
+            "--batch-size",
+            "1",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"rebuilt": 0, "ready": True, "scope_id": None}
+    assert not embedding.documents
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (InferenceUnavailableError("embed", "private provider response"), "experience_rebuild_failed"),
+        (
+            ArtifactSearchUnavailable("experience", "Vector schema does not match profile"),
+            "projection_verification_failed",
+        ),
+    ],
+)
+def test_experience_projection_rebuild_cli_reports_failure(monkeypatch, failure, code) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from powercontext.cli.app import create_cli
+    from powercontext.server import cli as server_cli
+
+    async def unavailable(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setenv("POWERCONTEXT_SERVER_ACCESS_MODE", "disabled")
+    monkeypatch.setattr(server_cli, "_experience_rebuild_projection", unavailable)
+    result = CliRunner().invoke(
+        create_cli([server_cli.app]), ["server", "experience-rebuild-projection", "--maintenance-confirmed"]
+    )
+    assert result.exit_code == 1
+    report = json.loads(result.output)
+    assert report["state"] == "blocked"
+    assert report["error"] == code
+    assert "private provider response" not in result.output
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "seekdb"])
+def test_experience_projection_rebuild_cli_requires_existing_target(tmp_path, monkeypatch, backend) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from powercontext.cli.app import create_cli
+    from powercontext.server.cli import app
+
+    database = tmp_path / "does_not_exist.db"
+    monkeypatch.setenv("POWERCONTEXT_SERVER_ACCESS_MODE", "disabled")
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_KIND", backend)
+    if backend == "sqlite":
+        monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_URL", f"sqlite+aiosqlite:///{database}")
+    else:
+        monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_PATH", str(database))
+    result = CliRunner().invoke(
+        create_cli([app]), ["server", "experience-rebuild-projection", "--maintenance-confirmed"]
+    )
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"] == "invalid_target"
+    assert "Read-only inspection" not in result.output
+    assert not database.exists()
+    assert not database.with_name(database.name + ".pc-migration.lock").exists()
+
+
+@pytest.mark.parametrize("pending", ["migration", "archive_restore"])
+def test_experience_projection_rebuild_cli_rejects_pending_recovery(tmp_path, monkeypatch, pending) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from typer.testing import CliRunner
+
+    from powercontext.builtin.persistence.migrations.deployment import server_bundle
+    from powercontext.builtin.persistence.migrations.sqlite import SQLiteMigrationRunner
+    from powercontext.builtin.runtime.processing_registry import canonical_processing_manifest
+    from powercontext.cli.app import create_cli
+    from powercontext.server import cli as server_cli
+
+    embedding = _ExperienceEmbedding()
+    database = tmp_path / "experience.db"
+    runner = SQLiteMigrationRunner(
+        database,
+        bundle=server_bundle(embedding_profile=embedding.profile),
+        configuration={
+            "processing_manifest": canonical_processing_manifest(BuiltinConfig()),
+            "embedding_enabled": True,
+            "embedding_profile": embedding.profile.model_dump(mode="json"),
+        },
+    )
+    plan = runner.plan()
+    runner.apply(plan_id=plan.plan_id, accepted=True, maintenance_confirmed=True)
+    if pending == "migration":
+        path = database.with_name(database.name + ".pc-migration-state") / "maintenance.json"
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence["state"] = "active"
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+    else:
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute(
+                "INSERT INTO pc_portable_restore_receipts "
+                "(bundle_id,format_version,total_digest,status,record_count,inserted,already_present,"
+                "projections_ready,updated_at) "
+                "VALUES ('partial',1,'sha256:digest','authoritative_restored',0,0,0,0,'2026-01-01T00:00:00Z')"
+            )
+    before = database.read_bytes()
+
+    async def embedding_models(*args, **kwargs):
+        return embedding, embedding
+
+    monkeypatch.setattr(server_cli, "_embedding_models", embedding_models)
+    monkeypatch.setenv("POWERCONTEXT_SERVER_ACCESS_MODE", "disabled")
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_KIND", "sqlite")
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_URL", f"sqlite+aiosqlite:///{database}")
+    result = CliRunner().invoke(
+        create_cli([server_cli.app]), ["server", "experience-rebuild-projection", "--maintenance-confirmed"]
+    )
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.output)
+    assert report["state"] == "blocked"
+    assert report["error"] == "recovery_required"
+    assert not embedding.documents
+    assert database.read_bytes() == before
+
+
+def test_experience_hybrid_uses_deployment_recall_channel_weights() -> None:
+    async def run(fts_weight: float, vector_weight: float) -> tuple[str, str, str]:
+        config = BuiltinConfig(
+            database=SQLiteConfig(),
+            runtime=RuntimeConfig(recall_fts_weight=fts_weight, recall_vector_weight=vector_weight),
+        )
+        async with open_builtin_runtime(config, embedding_model=_ExperienceEmbedding()) as runtime:
+            scope = await _scope(runtime)
+            lexical, _ = await _approve(runtime, scope, "experience", "rollback procedure")
+            semantic, _ = await _approve(runtime, scope, "experience", "undo deployment")
+            application = runtime.artifacts.for_scope(scope)
+            hybrid = await application.search("experience", {"query": "rollback", "mode": "hybrid"})
+            override = await application.search(
+                "experience",
+                {
+                    "query": "rollback",
+                    "mode": "hybrid",
+                    "fusion": {"method": "rrf", "params": {"weights": {"text": 3, "vector": 1}}},
+                },
+            )
+            prepared = await runtime.context.for_scope(scope).prepare(
+                PrepareContextRequest(
+                    query="rollback",
+                    assembly=ContextAssembly(sections=(ContextAssemblySection(family="experience", limit=1),)),
+                )
+            )
+            assert isinstance(prepared, PreparedContext) and prepared.content is not None
+            labels = {lexical.artifact_id: "lexical", semantic.artifact_id: "semantic"}
+            top_prepare = "lexical" if "rollback procedure" in prepared.content else "semantic"
+            return (
+                labels[hybrid.matches[0].artifact_ref.artifact_id],
+                top_prepare,
+                labels[override.matches[0].artifact_ref.artifact_id],
+            )
+
+    assert asyncio.run(run(3.0, 1.0)) == ("lexical", "lexical", "lexical")
+    assert asyncio.run(run(1.0, 3.0)) == ("semantic", "semantic", "lexical")
+
+
+def test_experience_hybrid_prepare_falls_back_on_unavailability() -> None:
+    async def scenario() -> None:
+        request = {"query": "rollback", "mode": "hybrid"}
+        embedding = _ExperienceEmbedding()
+        config = BuiltinConfig(database=SQLiteConfig())
+        async with open_builtin_runtime(config, embedding_model=embedding) as runtime:
+            scope = await _scope(runtime)
+            await _approve(runtime, scope, "experience", "undo deployment")
+            await _approve(runtime, scope, "experience", "rollback procedure")
+            prepare = PrepareContextRequest(
+                query="rollback",
+                assembly=ContextAssembly(sections=(ContextAssemblySection(family="experience", limit=2),)),
+                include_receipt=True,
+            )
+            result = await runtime.context.for_scope(scope).prepare(prepare)
+            assert isinstance(result, PreparedContext)
+            assert result.content is not None and "undo deployment" in result.content
+            assert result.receipt is not None
+            assert any(
+                group.family == "experience" and group.mode == "hybrid" for group in result.receipt.retrieval.searches
+            )
+
+            embedding.unavailable = True
+            with pytest.raises(InferenceUnavailableError):
+                await runtime.artifacts.for_scope(scope).search("experience", request)
+            fallback = await runtime.context.for_scope(scope).prepare(prepare)
+            assert isinstance(fallback, PreparedContext)
+            assert fallback.content is not None and "rollback procedure" in fallback.content
+            assert "undo deployment" not in fallback.content
+            assert fallback.receipt is not None
+            assert any(
+                group.family == "experience"
+                and group.mode == "fts"
+                and group.fallback_reason == "inference_unavailable"
+                for group in fallback.receipt.retrieval.searches
+            )
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("family", ["experience", "skill"])
@@ -330,8 +897,10 @@ def test_skill_library_preserves_combined_window_whole_query_and_active_order() 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("family", ["experience", "skill"])
-def test_public_search_missing_selected_revision_is_an_internal_contract_failure(family: str) -> None:
+@pytest.mark.parametrize(
+    ("family", "fusion"), [("experience", None), ("experience", {"method": "rrf"}), ("skill", None)]
+)
+def test_public_search_missing_selected_revision_is_an_internal_contract_failure(family: str, fusion) -> None:
     from powercontext.builtin.runtime.experience_search import ExperienceArtifactSearcher
     from powercontext.builtin.runtime.skill_search import SkillArtifactSearcher
 
@@ -354,6 +923,6 @@ def test_public_search_missing_selected_revision_is_an_internal_contract_failure
             searcher = ExperienceArtifactSearcher if family == "experience" else SkillArtifactSearcher
             service.register(searcher(contexts.database, contexts.repositories.artifacts, Index()))
             with pytest.raises(ArtifactSearchContractError):
-                await service.search("project", family, {"query": "needle"})
+                await service.search("project", family, {"query": "needle", **({"fusion": fusion} if fusion else {})})
 
     asyncio.run(scenario())

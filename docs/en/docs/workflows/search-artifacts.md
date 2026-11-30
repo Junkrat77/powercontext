@@ -36,7 +36,7 @@ The built-in deployment currently exposes these capabilities through this route:
 
 | Family | Unified search | Modes and default | Searchable content |
 | --- | --- | --- | --- |
-| `experience` | Supported | `text`; omitted mode selects text | Approved, active Experience heads |
+| `experience` | Supported | `text` by default; `vector` and `hybrid` on SQLite, OceanBase, and seekDB with configured Embedding | Approved, active Experience heads |
 | `skill` | Supported | `text`; omitted mode selects text | Approved, active managed Skill heads; external Skill catalogs are excluded |
 | `topic-memory` | Supported | `text`, `vector`, `hybrid`; default is hybrid with configured Embedding, otherwise text | Current Topic Memory heads, including title/summary and detail channels |
 | `atomic-memory` | Supported | `text`, `vector`, `hybrid`; default is text | Active independent Atomic Memory heads in the readable Scope |
@@ -60,11 +60,11 @@ Embedding model and index Profile. See [Configure vector search](configure-vecto
 | `admission` | Optional object | Controls whether a retrieved candidate may contribute; fields are described below. |
 | `min_score` | Optional finite number in `[0, 1]` | Keeps only results whose normalized retrieval score is at least this value. Omitted means no score threshold. |
 | `include_scores` | Boolean, default `false` | Adds retrieval and available channel scores to each result. |
-| `fusion` | Optional object | Topic and Atomic expose `rrf`; see [Fusion algorithms and parameters](search-fusion.md). |
+| `fusion` | Optional object | Experience, Topic, and Atomic expose `rrf`; see [Fusion algorithms and parameters](search-fusion.md). |
 
 Omit optional fields to use their defaults. Explicit `null`, unknown fields, numeric strings, and booleans in numeric
 fields are rejected. `limit` must be an integer; `include_scores` must be a JSON boolean. Request `rerank` and the
-`weighted_score` fusion method are unsupported. Experience and Skill reject `fusion` entirely.
+`weighted_score` fusion method are unsupported. Skill rejects `fusion` entirely.
 
 Thresholds are applied after admission and score calculation, before the final limit. The search does not add lower
 scoring candidates to fill a result after `min_score` removes hits. Enabling scores changes only response metadata;
@@ -95,6 +95,70 @@ check precedes scoring and truncation. Unapproved or inactive heads cannot enter
 Their normalized score is `relevance / (1 + relevance)`, where relevance is the negated SQLite BM25 raw score or the
 OceanBase MATCH raw score. Both backends produce scores in `[0, 1]`, but their scales differ. Choose `min_score` from
 observed results for your backend and workload; there is no shared recommended threshold across backends.
+
+## Experience vector and hybrid search
+
+Pass `"mode": "vector"` or `"mode": "hybrid"` to the Experience search endpoint with a unit-normalized
+[Embedding model](configure-vector-search.md) configured on SQLite, OceanBase, or seekDB. The `text` channel uses
+SQLite FTS5 or native FULLTEXT with the lexical admission rules above. The `vector` channel uses exact sqlite-vec
+L2 distance on SQLite and native VECTOR/HNSW approximate L2 retrieval on OceanBase/seekDB. It admits candidates whose cosine
+similarity is at least `admission.min_semantic_similarity` (default `0.3`, range `[-1, 1]`). This field is available
+in vector and hybrid modes. Vector mode searches only the vector channel. In hybrid mode an Experience can qualify
+through either channel.
+
+When `fusion` is omitted in hybrid mode, the two channels use the deployment's recall channel weights
+(`recall_fts_weight` and `recall_vector_weight`, equal by default). Set `fusion.method` to `"rrf"` and use
+`fusion.params.rank_constant` (default `60`) and `fusion.params.weights` (`text`, `vector`) to replace the
+deployment defaults for a single request.
+Only enabled channels can have weights, and their total must be positive. `min_score` applies to the normalized
+retrieval score. Explicit vector and hybrid requests surface embedding or storage failures.
+
+Document embeddings are generated before approval, direct writes, publication, and merge/restore commits.
+The exact revision, embedding input hash, profile fingerprint, and vector are persisted in `pc_experience_embeddings`. Publication
+updates the authoritative head, FTS projection, and vector projection in the same transaction. Lifecycle changes
+remove inactive heads from the sqlite-vec helper; native retrieval filters by the exact active head before selecting candidates.
+Query execution generates only the query vector and
+reads the persisted indexes in one snapshot; normal restarts reuse document vectors.
+
+Existing managed databases require the schema migration through the normal `db-migrate` workflow
+(registered in the cumulative `000` revision during development).
+Startup never calls the embedding model to build Experience vectors. Historical Experience revisions without
+vectors do not block startup, text search, or default Prepare recall. Before using vector or hybrid search,
+stop all writers and fill the missing vectors explicitly:
+
+```bash
+powercontext server experience-rebuild-projection --env-file /path/to/server.env --maintenance-confirmed
+```
+
+This command supports SQLite, OceanBase, and seekDB. It embeds missing or mismatched active revisions, removes obsolete
+projection rows, and repairs the SQLite helper; native indexes are maintained by the database. It reuses matching
+document vectors. Use `--scope-id` for one Scope; omit it for the
+whole database. `--batch-size` defaults to `inference.embedding_batch_size`. The JSON result reports `rebuilt`
+and `ready` for the selected Scope or database. Completed batches survive interruption; rerunning fills the remainder.
+The target database must already exist. For managed databases, complete pending migration or archive restoration
+before rebuilding. Expected backend, projection, and model failures return a `state: blocked` JSON result with
+an error code and recovery guidance, without provider details.
+Changing the embedding profile requires the deployment's normal profile migration before rebuilding.
+OceanBase requires `--evidence-dir /path/to/evidence --lock-coordination single-host`, using the same fixed coordinator
+host and evidence directory as `db-migrate`. After an interrupted remote maintenance operation, use
+`--acknowledge-previous-run TOKEN` only after confirming that operation has ended. Embedded seekDB uses its local storage
+lock and defaults to the sibling `.pc-migration-state` directory; pass `--evidence-dir` if migration used a custom directory.
+OceanBase maintenance verifies that two connections reach the same database and checks coordination before each
+transaction and commit. Loss of the coordinator lock prevents the next batch from committing.
+An incomplete vector projection returns `ArtifactSearchUnavailable` with the rebuild command instead of partial
+vector results.
+Managed database verification rejects incompatible profile fingerprints and vector schema. SQLite also checks vector
+byte lengths and helper rows against the matching active Experience projections.
+Portable archive restoration backfills Experience vectors before reporting that projections are ready.
+Document embedding usage is attributed to `experience_indexing`; query embedding usage to `experience_recall`.
+
+Prepared Context automatically uses Experience hybrid recall on all three backends when a unit-normalized Embedding model is
+configured and the Scope's active Experience vectors are complete, and otherwise uses text recall.
+Prepare uses its shared query embedding wait budget and falls back to text when that budget is exhausted or the
+embedding model is temporarily unavailable. If a Scope still has historical active Experience revisions without
+matching vectors, Prepare uses text recall without calling the embedding model until `experience-rebuild-projection`
+fills them. With an embedding model configured, Experience writes and archive restoration generate document
+vectors synchronously, adding model calls and write/restore latency.
 
 ## Topic Memory controls
 
@@ -224,14 +288,14 @@ scores of channels that admitted this result:
 | --- | --- | --- |
 | `sqlite_bm25` | Signed SQLite FTS BM25 score | Lower; matching scores are negative |
 | `oceanbase_match` | OceanBase MATCH relevance | Higher |
-| `l2_distance` | Topic or Atomic vector L2 distance | Lower |
+| `l2_distance` | Experience, Topic, or Atomic vector L2 distance | Lower |
 
-Experience and Skill use `text`; Atomic uses `text` and `vector`; Topic uses the four names above. Missing channels
+Skill uses `text`. Experience and Atomic use `text` and/or `vector` according to the mode. Topic uses the four names above. Missing channels
 are omitted, with no fabricated zero. An admitted zero-weight channel can still appear in metadata when another
 channel selects the same Artifact. Topic detail raw scores belong to the representative detail chunk selected by that channel.
 
 Raw values are backend and query dependent; they are not a universal similarity scale across queries or backends.
-Topic and Atomic channel raw values are FTS scores or vector distances, not RRF contributions. Scores belong to this search
+Channel raw values describe FTS relevance or vector distance. Scores belong to this search
 response and do not alter persisted Artifact content or lineage. With `include_scores: false`, `scores` is omitted.
 
 ## Failures and existing interfaces

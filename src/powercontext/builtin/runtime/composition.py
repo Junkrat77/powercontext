@@ -126,6 +126,7 @@ from powercontext.builtin.persistence.experience_index import ensure_artifact_he
 from powercontext.builtin.persistence.lexical_projection import refresh_lexical_projections
 from powercontext.builtin.persistence.oceanbase.atomic_memory_index import OceanBaseAtomicMemoryIndex
 from powercontext.builtin.persistence.oceanbase.experience_index import OceanBaseExperienceFTSIndex
+from powercontext.builtin.persistence.oceanbase.experience_vectors import OceanBaseExperienceVectorIndex
 from powercontext.builtin.persistence.oceanbase.profile import OceanBaseConfig, OceanBaseProfile
 from powercontext.builtin.persistence.oceanbase.topic_memory_index import (
     OceanBaseTopicMemoryFTSIndex,
@@ -142,6 +143,7 @@ from powercontext.builtin.persistence.seekdb.profile import SeekDBConfig, SeekDB
 from powercontext.builtin.persistence.skill_distribution_schema import ensure_skill_distribution_schema
 from powercontext.builtin.persistence.sqlite.atomic_memory_index import SQLiteAtomicMemoryIndex
 from powercontext.builtin.persistence.sqlite.experience_index import SQLiteExperienceFTSIndex
+from powercontext.builtin.persistence.sqlite.experience_vectors import SQLiteExperienceVectorIndex
 from powercontext.builtin.persistence.sqlite.profile import SQLiteConfig, SQLiteProfile
 from powercontext.builtin.persistence.sqlite.topic_memory_index import (
     SQLiteTopicMemoryFTSIndex,
@@ -510,7 +512,7 @@ def _artifact_merge_application(contexts: RelationalContexts, config: RuntimeCon
     )
     experience = ArtifactMergeService(
         artifacts=contexts.repositories.artifacts,
-        adapter=ExperienceMergeAdapter(contexts.experience_index),
+        adapter=ExperienceMergeAdapter(contexts.experience_index, contexts.experience_publisher),
         security=ArtifactMergeAccess("experience"),
         merge_tags=partial(merge_artifact_tags, family="experience", maximum=config.tag_max_per_artifact),
         preview_signer=signer,
@@ -827,8 +829,10 @@ async def open_builtin_runtime(  # noqa: C901
                 if spec.processing_family in registered_families or (spec.family is None and registered_families)
             )
         topic_memory_processing_available = _topic_memory_processing_available(config, processing_bindings)
-        artifact_search, topic_memory_searcher = compose_artifact_search(
-            contexts, configured_embedding, observer=topic_memory_search_observer
+        artifact_search, topic_memory_searcher, experience_searcher = compose_artifact_search(
+            contexts,
+            configured_embedding,
+            observer=topic_memory_search_observer,
         )
         runtime = await resources.enter_async_context(
             BuiltinRuntime(
@@ -904,6 +908,7 @@ async def open_builtin_runtime(  # noqa: C901
                 ),
                 generation_concurrency=config.runtime.generation_concurrency,
                 experience_recall=contexts.search_experience_outcome,
+                experience_hybrid_searcher=experience_searcher if experience_searcher.hybrid_available else None,
                 artifact_search=artifact_search,
                 skill_recall=contexts.search_skills,
                 skill_lister=contexts.list_skills,
@@ -1199,9 +1204,15 @@ def compose_artifact_search(contexts, embedding_model=None, *, observer=None):
     """Use the same Family-owned Searchers in Server, SDK and generation Workers."""
     # Plugin families are searched by their plugins through the Server, not here.
     artifact_search = ArtifactSearchService(known_families=contexts.repositories.artifacts.families)
-    artifact_search.register(
-        ExperienceArtifactSearcher(contexts.database, contexts.repositories.artifacts, contexts.experience_index)
+    experience_searcher = ExperienceArtifactSearcher(
+        contexts.database,
+        contexts.repositories.artifacts,
+        contexts.experience_index,
+        embedding_model=embedding_model,
+        vector_index=contexts.experience_publisher.vectors,
+        recall_channel_weights=contexts.recall_channel_weights,
     )
+    artifact_search.register(experience_searcher, embedding_purpose=ModelUsagePurpose.EXPERIENCE_RECALL)
     artifact_search.register(contexts.list_skills)
     topic_memory_searcher = TopicMemorySearcher(
         search=contexts.search_topic_memories,
@@ -1214,7 +1225,7 @@ def compose_artifact_search(contexts, embedding_model=None, *, observer=None):
         AtomicArtifactSearcher(application=contexts.atomic_memory),
         embedding_purpose=ModelUsagePurpose.MEMORY_RECALL,
     )
-    return artifact_search, topic_memory_searcher
+    return artifact_search, topic_memory_searcher, experience_searcher
 
 
 @asynccontextmanager
@@ -1252,6 +1263,7 @@ async def open_builtin_contexts(  # noqa: C901 -- Backend admission and resource
     configured_token_estimator = character_token_estimator() if token_estimator is None else token_estimator
     if isinstance(database, SQLiteConfig):
         experience_index = SQLiteExperienceFTSIndex()
+        experience_vectors = SQLiteExperienceVectorIndex(None if embedding_model is None else embedding_model.profile)
         topic_indexes: list[TopicMemoryIndex] = [SQLiteTopicMemoryFTSIndex()]
         if embedding_model is not None:
             topic_indexes.append(SQLiteTopicMemoryVectorIndex(embedding_model.profile))
@@ -1306,6 +1318,7 @@ async def open_builtin_contexts(  # noqa: C901 -- Backend admission and resource
                         await ensure_artifact_head_searchable_text(connection)
                         await assert_atomic_memory_migration_ready(connection)
                         await experience_index.initialize(connection)
+                        await experience_vectors.initialize(connection)
                     await _initialize_archive_aware_topics(
                         connection, topic_index, worker=_topic_memory_worker, recovery=_archive_recovery
                     )
@@ -1322,6 +1335,8 @@ async def open_builtin_contexts(  # noqa: C901 -- Backend admission and resource
                 atomic_memory_restore_retry_budget=config.runtime.atomic_memory_restore_retry_budget,
                 atomic_memory_processing_config=AtomicMemoryProcessingConfig.from_runtime(config.runtime),
                 experience_index=experience_index,
+                experience_vectors=experience_vectors,
+                experience_embedding_batch_size=config.inference.embedding_batch_size,
                 candidate_pipeline=candidate_pipeline,
                 experience_pipeline=experience_pipeline,
                 experience_generator=experience_generator,
@@ -1354,12 +1369,15 @@ async def open_builtin_contexts(  # noqa: C901 -- Backend admission and resource
                 yield contexts
         return
     experience_index = OceanBaseExperienceFTSIndex()
+    experience_vectors = None if embedding_model is None else OceanBaseExperienceVectorIndex(embedding_model.profile)
     topic_indexes: list[TopicMemoryIndex] = [OceanBaseTopicMemoryFTSIndex()]
     if embedding_model is not None:
         topic_indexes.append(OceanBaseTopicMemoryVectorIndex(embedding_model.profile))
     topic_index = CompositeTopicMemoryIndex(*topic_indexes)
     atomic_index = OceanBaseAtomicMemoryIndex(None if embedding_model is None else embedding_model.profile)
     tables = BUILTIN_TABLES + topic_index.tables + atomic_index.tables
+    if experience_vectors is not None:
+        tables += experience_vectors.tables
     if isinstance(database, OceanBaseConfig):
         profile_context = OceanBaseProfile.open(database, tables=tables, _archive_recovery=_archive_recovery)
     elif isinstance(database, SeekDBConfig):
@@ -1394,6 +1412,8 @@ async def open_builtin_contexts(  # noqa: C901 -- Backend admission and resource
                     await ensure_artifact_head_searchable_text(connection)
                     await assert_atomic_memory_migration_ready(connection)
                     await experience_index.initialize(connection)
+                    if experience_vectors is not None:
+                        await experience_vectors.initialize(connection)
                 await _initialize_archive_aware_topics(
                     connection, topic_index, worker=_topic_memory_worker, recovery=_archive_recovery
                 )
@@ -1410,6 +1430,8 @@ async def open_builtin_contexts(  # noqa: C901 -- Backend admission and resource
             atomic_memory_restore_retry_budget=config.runtime.atomic_memory_restore_retry_budget,
             atomic_memory_processing_config=AtomicMemoryProcessingConfig.from_runtime(config.runtime),
             experience_index=experience_index,
+            experience_vectors=experience_vectors,
+            experience_embedding_batch_size=config.inference.embedding_batch_size,
             candidate_pipeline=candidate_pipeline,
             experience_pipeline=experience_pipeline,
             experience_generator=experience_generator,

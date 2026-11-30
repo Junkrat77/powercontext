@@ -63,7 +63,8 @@
     ],
     "000": [
       "schemas/sqlite-000.json",
-      "schemas/mysql-000.json"
+      "schemas/mysql-000.json",
+      "profiles/vector-000.json"
     ]
   },
   "sqlite_baselines": {
@@ -113,7 +114,7 @@
       "ecebbef5e9c33c1445a3686a1e6753b7e513c13db70ab8fe79483eceba1930c7"
     ],
     "000": [
-      "7a748a60138e2c22057ed757927573a77790efa55956119138f07fed7e79b9ad"
+      "ef4053bc440ce0bce29bc4ba8fb9e20a5da16da7a2c17cea96c4beaf4a8e4de4"
     ]
   },
   "affected_objects": [
@@ -182,6 +183,17 @@
     "pc_context_prepare_diagnostics",
     "pc_decision_observations",
     "pc_dream_runs",
+    "pc_experience_embeddings",
+    "pc_experience_embeddings_head_delete",
+    "pc_experience_vec",
+    "pc_experience_vec_chunks",
+    "pc_experience_vec_delete",
+    "pc_experience_vec_head_update",
+    "pc_experience_vec_info",
+    "pc_experience_vec_insert",
+    "pc_experience_vec_rowids",
+    "pc_experience_vec_update",
+    "pc_experience_vec_vector_chunks00",
     "pc_external_skill_registrations",
     "pc_lexical_projection_versions",
     "pc_memory_artifact_archive",
@@ -368,6 +380,20 @@
         "seekdb",
         "oceanbase"
       ]
+    },
+    {
+      "id": "experience_vectors",
+      "revision": "000",
+      "kind": "projection",
+      "module": "experience_vectors_000.py",
+      "depends_on": [
+        "source_collection"
+      ],
+      "backends": [
+        "sqlite",
+        "seekdb",
+        "oceanbase"
+      ]
     }
   ],
   "domain_readiness": {
@@ -430,7 +456,8 @@
     "000": [
       "source_collection",
       "portable_storage",
-      "atomic_memory_evidence_projection"
+      "atomic_memory_evidence_projection",
+      "experience_vectors"
     ]
   },
   "retained_fingerprints": {
@@ -461,5 +488,10 @@
   "mysql_history": "mysql",
   "mysql_schema_extensions": {
     "seekdb_code": "profiles/seekdb-code.json"
+  },
+  "vector_profile_extensions": {
+    "revisions": {
+      "000": "profiles/vector-000.json"
+    }
   }
 }

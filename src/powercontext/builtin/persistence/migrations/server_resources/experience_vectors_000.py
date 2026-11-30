@@ -1,0 +1,66 @@
+# Copyright (c) 2026 OceanBase.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Validate persisted Experience vectors and the SQLite active-head helper."""
+
+import hashlib
+
+from sqlalchemy import text
+
+from powercontext.builtin.artifacts.memory import EmbeddingProfile
+from powercontext.builtin.persistence.migrations.models import MigrationError
+
+
+def preflight(connection, *, configuration):
+    # The projection tables are introduced by this revision.
+    pass
+
+
+def validate(connection, *, configuration):
+    if configuration.get("embedding_profile") is None:
+        return
+    profile = EmbeddingProfile.model_validate(configuration["embedding_profile"])
+    parameters = {
+        "profile": hashlib.sha256(profile.model_dump_json().encode()).hexdigest(),
+        "length": profile.dimension * 4,
+    }
+    invalid = "profile_fingerprint<>:profile"
+    if connection.dialect.name == "sqlite":
+        invalid += " OR length(embedding)<>:length"
+    if connection.execute(
+        text("SELECT 1 FROM pc_experience_embeddings WHERE " + invalid + " LIMIT 1"),  # noqa: S608 -- Fixed predicates.
+        parameters,
+    ).first():
+        raise MigrationError("embedding_profile_mismatch", "Experience vectors differ from the configured profile.")
+    if connection.dialect.name != "sqlite":
+        return  # Native VECTOR dimension and HNSW definitions are checked by the managed layout.
+    expected = (
+        "SELECT p.vector_id, p.scope_id, p.embedding FROM pc_experience_embeddings p "
+        "JOIN pc_artifact_heads h ON h.scope_id=p.scope_id AND h.family='experience' "
+        "AND h.artifact_id=p.artifact_id AND h.revision=p.revision "
+        "WHERE h.lifecycle_state='active' AND p.profile_fingerprint=:profile"
+    )
+    actual = "SELECT rowid, scope_id, embedding FROM pc_experience_vec"
+    for left, right in ((expected, actual), (actual, expected)):
+        if connection.execute(
+            text(f"SELECT 1 FROM ({left} EXCEPT {right}) LIMIT 1"),  # noqa: S608 -- Both queries are fixed above.
+            parameters,
+        ).first():
+            raise MigrationError(
+                "projection_verification_failed", "Experience vector helper differs from active heads."
+            )
+
+
+apply = validate
+verify = validate

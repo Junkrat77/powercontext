@@ -61,6 +61,7 @@ from powercontext.builtin.persistence.database import AsyncDatabase
 from powercontext.builtin.persistence.dream import DreamRepository
 from powercontext.builtin.persistence.errors import RepositoryError, RepositoryNotFoundError
 from powercontext.builtin.persistence.experience_index import ExperienceIndex
+from powercontext.builtin.persistence.experience_projection import ExperienceProjection, ExperienceProjectionPublisher
 from powercontext.builtin.persistence.family_management import HandoffManagementWriter, PromptManagementWriter
 from powercontext.builtin.persistence.generation_sources import GenerationSourceAccess
 from powercontext.builtin.persistence.profile import ProfilePolicyRepository
@@ -114,6 +115,7 @@ class ReviewService:
         candidates: CandidateRepository,
         artifacts: ArtifactRepository,
         experience_index: ExperienceIndex,
+        experience_publisher: ExperienceProjectionPublisher | None = None,
         skill_packages: SkillPackageRepository,
         sources: GenerationSourceAccess,
         id_factory: IdFactory,
@@ -130,6 +132,7 @@ class ReviewService:
         self._candidates = candidates
         self._artifacts = artifacts
         self._experience_index = experience_index
+        self._experience_publisher = experience_publisher or ExperienceProjectionPublisher(experience_index)
         self._skill_packages = skill_packages
         self._sources = sources
         self._id_factory = id_factory
@@ -708,6 +711,13 @@ class ReviewService:
             return await self._approve_handoff_dream(candidate_id, expected_version)
         if current.family == Prompt.family:
             return await self._approve_prompt_dream(candidate_id, expected_version)
+        if current.version != expected_version:
+            raise CandidateConflictError(candidate_id, expected_version, current.version)
+        projection = (
+            await self._experience_publisher.prepare(current.proposal, usage_scope_id=self._scope_id)
+            if isinstance(current.proposal, ExperienceContent)
+            else None
+        )
         async with self._connection() as connection:
             current = await self._candidates.get(connection, self._scope_id, candidate_id)
             if current.status is CandidateStatus.REJECTED:
@@ -777,7 +787,9 @@ class ReviewService:
                         raise
                     raise ArtifactTargetConflictError(candidate.target, artifact_current.as_ref()) from error
             if isinstance(artifact, Experience):
-                await self._experience_index.replace(connection, self._scope_id, artifact)
+                await self._experience_publisher.publish(
+                    connection, self._scope_id, artifact, cast(ExperienceProjection, projection)
+                )
             elif isinstance(artifact, Skill) and artifact.content.package is not None:
                 package = await self._skill_packages.get(connection, self._scope_id, artifact.content.package)
                 await self._experience_index.replace_skill(connection, self._scope_id, artifact, package)

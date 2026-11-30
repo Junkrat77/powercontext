@@ -141,6 +141,8 @@ from powercontext.builtin.persistence.experience_index import (
     experience_search_hits,
     skill_search_hits,
 )
+from powercontext.builtin.persistence.experience_projection import ExperienceProjectionPublisher
+from powercontext.builtin.persistence.experience_vectors import ExperienceVectorIndex
 from powercontext.builtin.persistence.external_skills import ExternalSkillRepository
 from powercontext.builtin.persistence.family_management import (
     AtomicMemoryManagementWriter,
@@ -325,6 +327,7 @@ class _ScopedServices:
     scope_id: str
     repositories: _Repositories
     experience_index: ExperienceIndex
+    experience_publisher: ExperienceProjectionPublisher
     candidate_pipeline: CandidatePipeline | AtomicMemoryGenerationPipeline | None
     experience_pipeline: ExperienceCandidatePipeline | None
     experience_generator: ExperienceGenerator | None
@@ -387,6 +390,7 @@ class _ScopedServices:
             candidates=self.repositories.candidates,
             artifacts=self.repositories.artifacts,
             experience_index=self.experience_index,
+            experience_publisher=self.experience_publisher,
             skill_packages=self.repositories.skill_packages,
             sources=self.generation_sources(),
             id_factory=self.id_factory,
@@ -505,6 +509,8 @@ class RelationalContexts:
         atomic_memory_restore_retry_budget: int = 3,
         atomic_memory_processing_config: AtomicMemoryProcessingConfig | None = None,
         experience_index: ExperienceIndex | None = None,
+        experience_vectors: ExperienceVectorIndex | None = None,
+        experience_embedding_batch_size: int = 10,
         candidate_pipeline: CandidatePipeline | AtomicMemoryGenerationPipeline | None = None,
         experience_pipeline: ExperienceCandidatePipeline | None = None,
         experience_generator: ExperienceGenerator | None = None,
@@ -539,10 +545,18 @@ class RelationalContexts:
         self.database = database
         self._tag_max_per_artifact = tag_max_per_artifact
         self._tag_max_query_labels = tag_max_query_labels
+        self.recall_channel_weights = recall_channel_weights
         self.scopes = ScopeApplication(database, cursor_secret=cursor_secret)
         self.source_registry = source_registry or BUILTIN_SOURCE_REGISTRY
         self.topic_memory_index = NoTopicMemoryIndex() if topic_memory_index is None else topic_memory_index
         self.experience_index = NoExperienceIndex() if experience_index is None else experience_index
+        self.experience_publisher = ExperienceProjectionPublisher(
+            self.experience_index,
+            experience_vectors,
+            embedding_model,
+            batch_size=experience_embedding_batch_size,
+            usage_reporter=self.model_usage_reporter,
+        )
         source_repository = SourceRepository(self.source_registry)
         artifact_repository = ArtifactRepository(
             BUILTIN_ARTIFACT_TYPES,
@@ -688,7 +702,7 @@ class RelationalContexts:
             topic_memory_writer,
             PromptManagementWriter(self.repositories.artifacts, self.prompt_registry),
             ProfileManagementWriter(self.repositories.artifacts),
-            ExperienceManagementWriter(self.repositories.artifacts, self.experience_index),
+            ExperienceManagementWriter(self.repositories.artifacts, self.experience_index, self.experience_publisher),
             SkillManagementWriter(
                 self.repositories.artifacts,
                 self.experience_index,
@@ -736,6 +750,7 @@ class RelationalContexts:
             self.repositories.artifacts,
             self.scopes,
             experience_index=self.experience_index,
+            experience_publisher=self.experience_publisher,
             topic_memory_writer=topic_memory_writer,
         )
         self._candidate_pipeline = candidate_pipeline
@@ -1561,6 +1576,7 @@ class RelationalContexts:
                 projection = await self._topic_memory_writer.prepare(topic.content, usage_scope_id=scope_id)
                 async with self.database.transaction() as connection:
                     await self.repositories.topic_memories.rebuild_current(connection, scope_id, topic, projection)
+            await self.experience_publisher.backfill(self.database, scope_id=scope_id)
         async with self.database.transaction() as connection:
             await self.topic_memory_index.validate_current(connection)
         async with self.database.transaction() as connection:
@@ -1673,6 +1689,7 @@ class RelationalContexts:
             scope_id=scope,
             repositories=self.repositories,
             experience_index=self.experience_index,
+            experience_publisher=self.experience_publisher,
             candidate_pipeline=self._candidate_pipeline,
             experience_pipeline=self._experience_pipeline,
             experience_generator=self._experience_generator,

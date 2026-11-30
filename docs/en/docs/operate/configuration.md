@@ -201,8 +201,8 @@ still occupies an HTTP slot until it finishes; reserve other slots for concurren
 | `POWERCONTEXT_SERVER_RUNTIME_RECALL_GATE_ROUND1_MIN_SEMANTIC_SIMILARITY` | `0.15` | Semantic-similarity admission floor for the first expansion round; must not exceed the round-zero `0.3` |
 | `POWERCONTEXT_SERVER_RUNTIME_RECALL_GATE_ROUND2_MIN_SEMANTIC_SIMILARITY` | `0.10` | Semantic-similarity admission floor for the second expansion round; must not exceed the first round's value |
 | `POWERCONTEXT_SERVER_RUNTIME_RECALL_GATE_ALLOW_WITH_RERANK` | `false` | Whether expansion may still run when `MEMORY_RERANK_ENABLED` is set; by default reranking ends the expansion |
-| `POWERCONTEXT_SERVER_RUNTIME_RECALL_FTS_WEIGHT` | `1.0` | Relative FTS contribution in hybrid Atomic Memory and Topic Memory RRF; `0` excludes FTS-only matches from hybrid results |
-| `POWERCONTEXT_SERVER_RUNTIME_RECALL_VECTOR_WEIGHT` | `1.0` | Relative vector contribution in hybrid Atomic Memory and Topic Memory RRF; `0` excludes vector-only matches from hybrid results |
+| `POWERCONTEXT_SERVER_RUNTIME_RECALL_FTS_WEIGHT` | `1.0` | Relative FTS contribution in hybrid Atomic Memory, Topic Memory, and Experience RRF; `0` excludes FTS-only matches from hybrid results |
+| `POWERCONTEXT_SERVER_RUNTIME_RECALL_VECTOR_WEIGHT` | `1.0` | Relative vector contribution in hybrid Atomic Memory, Topic Memory, and Experience RRF; `0` excludes vector-only matches from hybrid results |
 | `POWERCONTEXT_SERVER_RUNTIME_RECALL_EMBEDDING_TIMEOUT_SECONDS` | `0.5` | Seconds one context preparation waits for query embeddings in total, at most `60`. The Atomic Memory searches of the Scope and each of its context references and the Topic Memory search share this budget, and only the time spent waiting for an embedding is charged to it: each search waits only for what the earlier ones left, so the preparation's wait stays within it however many Scopes are searched, while database reads and reranking between the searches do not use it up. The search whose embedding wait spends the budget logs `memory.search.embedding_fallback` or `topic_memory.search.embedding_fallback` once. A later search in the same preparation sends no new embedding request and logs no fallback event: it still uses a query vector an earlier search obtained, and otherwise continues with lexical matching only. The default covers a typical remote embedding round trip; keep it below the prepare request timeout of the hosts in use. The shortest default is Cindy's prompt hook, which gives preparation at most 1.3 seconds of its 1.8-second hook budget; OpenClaw allows 2.5 seconds per request, and Kimi Code, ZCode, and DSH allow 3 seconds per request within a 4-second total budget |
 | `POWERCONTEXT_SERVER_RUNTIME_MEMORY_SCHEDULE_SECONDS` | unset | Memory automatic admission interval; `SCHEDULE_SECONDS` remains a compatibility alias |
 | `POWERCONTEXT_SERVER_RUNTIME_TOPIC_MEMORY_SCHEDULE_SECONDS` | unset | Topic Memory automatic admission interval; unset disables new automatic admission |
@@ -267,14 +267,14 @@ still occupies an HTTP slot until it finishes; reserve other slots for concurren
 | `POWERCONTEXT_SERVER_RUNTIME_EXPERIENCE_SCHEDULE_SECONDS` | unset | Experience automatic admission interval; unset preserves accepted work and stops new automatic admission |
 | `POWERCONTEXT_SERVER_EXTERNAL_SKILLS` | automatic local project targets | JSON override containing the host identity and explicit Agent Skill targets |
 
-The recall channel weights are a ratio and apply to Atomic Memory and Topic Memory only after hybrid candidates pass
+The recall channel weights are a ratio and apply to Atomic Memory, Topic Memory, and Experience only after hybrid candidates pass
 their channel admission floors. Single-channel searches remain unweighted; `auto` applies the weights only when it
 selects hybrid search. Atomic Memory excludes zero-weight channels from `matched_by` and recall-gate relevance.
 Topic Memory retains their evidence for Topics selected by a positive-weight channel.
 Scaling both values equally has no effect. Setting one value to `0` excludes that channel from hybrid fusion, but a
 higher weight cannot restore a candidate rejected before fusion. A zero weight does not disable that channel's
 retrieval or admission work: vector embeddings may still be generated, and retrieval/admission counts still include
-the zero-weight channel. A Topic or Atomic Memory Artifact search request that supplies its own `fusion` parameters replaces the
+the zero-weight channel. A Topic, Atomic Memory, or Experience Artifact search request that supplies its own `fusion` parameters replaces the
 deployment recall weights entirely. The deployment weights apply only when the request does not specify `fusion`
 parameters. After normalization, each non-zero channel weight must be at least the smallest normal IEEE 754 binary64
 value (`2.2250738585072014e-308`); smaller values are rejected at startup. Only an explicit `0` disables a channel's
@@ -691,12 +691,17 @@ Full OceanBase Server deployments require a prepared database and explicit Serve
 database auto-provisioning does not replace that admission contract.
 See [Install and run](../get-started/install-and-run.md) for custom names, permissions, and old seekDB data handling.
 
-### Embeddings and SQLite vector search
+### Embeddings and vector search
 
 Vector search requires all three embedding identity variables: model, stable profile ID, and positive dimension.
 Normalization defaults to `unit`; timeout and batch size are optional controls. SQLite vector and hybrid search use the
 bundled sqlite-vec extension. The Server probes it when opening the database, and startup fails if the installed library
 is incompatible with the platform or SQLite build. Full-text search remains available without an embedding profile.
+
+Experience also supports vector and hybrid search on OceanBase/seekDB with native VECTOR/HNSW indexes and the same
+embedding profile. Startup does not generate Experience embeddings; fill historical vectors with
+`powercontext server experience-rebuild-projection --maintenance-confirmed`. See [Search artifacts](../workflows/search-artifacts.md)
+for backend maintenance options. Writes and archive restoration still generate document vectors synchronously.
 For configuration and capability verification, see [Configure vector search](../workflows/configure-vector-search.md).
 
 ## CLI Server connection
